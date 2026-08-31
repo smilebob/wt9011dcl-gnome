@@ -1,0 +1,25 @@
+/* Custom CSS for WT9011DCL GNOME Application */
+
+window {
+    background-color: @window_bg_color;
+    color: @window_fg_color;
+}
+
+.suggested-action {
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    font-weight: bold;
+}
+
+.destructive-action {
+    background-color: @destructive_bg_color;
+    color: @destructive_fg_color;
+    font-weight: bold;
+}
+
+.card-frame {
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background-color: @card_bg_color;
+    padding: 16px;
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=WT9011DCL Moniteur Bluetooth
+Comment=Application GNOME pour le suivi télémétrique et courbes du capteur IMU 9-axes WT9011DCL
+Exec=/usr/bin/python3 /home/pierre/Projets/wt9011dcl-gnome/main.py
+Icon=bluetooth-active-symbolic
+Terminal=false
+Type=Application
+Categories=Development;Engineering;Science;GTK;
+StartupNotify=true
