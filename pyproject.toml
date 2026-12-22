@@ -6,6 +6,8 @@ requires-python = ">=3.11"
 dependencies = [
     "numpy",
     "bleak",
+    "esptool>=4.7,<5",
+    "esp-idf-nvs-partition-gen>=0.1.2",
 ]
 
 [project.optional-dependencies]

@@ -23,6 +23,7 @@ except Exception as e:
     sys.exit(1)
 
 from src.ui.window import MainWindow
+from src.ui.esp32_wizard import ESP32SetupWizard
 
 
 class WT9011Application(Adw.Application):
@@ -31,6 +32,7 @@ class WT9011Application(Adw.Application):
             application_id=None,
             flags=Gio.ApplicationFlags.NON_UNIQUE
         )
+        self._esp32_wizard = None
         logger.info("Instance Adw.Application créée (application_id=None, NON_UNIQUE).")
 
     def do_activate(self):
@@ -101,6 +103,20 @@ class WT9011Application(Adw.Application):
         calib_mag_action = Gio.SimpleAction.new("calibrate_mag", None)
         calib_mag_action.connect("activate", lambda a, p: win.calibrate_mag())
         self.add_action(calib_mag_action)
+
+        # ESP32 Zero-CLI Setup Wizard action
+        esp32_wizard_action = Gio.SimpleAction.new("open_esp32_wizard", None)
+        esp32_wizard_action.connect("activate", lambda a, p: self._open_esp32_wizard(win))
+        self.add_action(esp32_wizard_action)
+
+    def _open_esp32_wizard(self, win: MainWindow):
+        if self._esp32_wizard is not None:
+            self._esp32_wizard.present()
+            return
+        wizard = ESP32SetupWizard(transient_for=win)
+        wizard.connect("destroy", lambda _w: setattr(self, "_esp32_wizard", None))
+        self._esp32_wizard = wizard
+        wizard.present()
 
     def _show_about_dialog(self, win):
         logger.info("Ouverture du dialogue À propos...")

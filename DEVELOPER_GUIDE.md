@@ -262,14 +262,44 @@ Base stockée dans `$XDG_DATA_HOME/wt9011dcl-gnome/equine.db` (`PRAGMA foreign_k
 
 ---
 
-## 8. Interface GTK4 / Libadwaita, Mode Coach & 3 Moteurs Cairo Natifs
+## 8. Interface GTK4 / Libadwaita, Mode Coach, Assistant ESP32 & 3 Moteurs Cairo Natifs
 
 - **`MainWindow` (`src/ui/window.py`)** : gère le cycle de vie de `BLEManager`, `ESP32UDPSource`, `CSVReplaySource`, `SensorSimulator`, `DataRecorder`, `HorseStore` et `EquineLocomotionEngine`. L'onglet initial reste `"dashboard"` ; `"coach"` est accessible dans `Adw.ViewStack` et via `app.goto_coach`.
 - **`CoachView` (`src/ui/coach_view.py`)** : widgets GTK4 natifs stylés par `.coach-*` dans `style.css` (polices 28–36 pt, contraste WCAG AAA ≥ 7:1). Les mises à jour DSP passent par `schedule_snapshot_update()` → `GLib.idle_add`.
+- **`ESP32SetupWizard` (`src/ui/esp32_wizard.py`)** : fenêtre modale `Adw.Window` linéaire en 5 étapes (`Gtk.Stack`) enregistrée via `Gio.SimpleAction.new("open_esp32_wizard", None)` dans `main.py` (single-instance) et accessible depuis le menu `window.py`, `CoachView` (quand `esp32_udp` est sélectionné) et `HelpView`. Le signal `close-request` interrompt `esptool` (`SIGTERM`) et positionne un drapeau `_closed` sur tous les callbacks `GLib.idle_add`.
 - **3 Moteurs Cairo Natifs** :
   - `curves_view.py` : buffer `deque(maxlen=1000)`, échelle dynamique, rendu 60 FPS `cr.line_to` / `cr.stroke`.
   - `orientation_view.py` : projection isométrique 3D avec rotation Tait-Bryan $R = R_z(\psi) R_y(\theta) R_x(\phi)$ vectorisée NumPy, algorithme du peintre et éclairage Lambertien $I = \max(0{,}2, \vec{N} \cdot \vec{L})$.
   - `compass_view.py` : cadran polaire rotatif `cr.rotate(-radians(yaw))`.
+
+---
+
+## 8b. Provisionnement Zéro-CLI ESP32 (`src/esp32_setup/`), NVS v2 & CI `firmware-v*`
+
+Le sous-package `src/esp32_setup/` est partagé à l'identique entre l'assistant GTK4 (`src/ui/esp32_wizard.py`) et la CLI (`python3 -m src.esp32_setup`) :
+
+- **`udev_helper.py` + `resources/99-wt9011-esp32.rules` + `scripts/install_udev_rule.sh`** :
+  - Scan pur-Python de `/dev/ttyACM*`/`ttyUSB*` et `/sys/class/tty/*/device` (VIDs `303a`, `10c4`, `1a86`, `0403`).
+  - Règles `udev` séparées : `SUBSYSTEM=="usb", ATTR{idVendor}=="<vid>", ENV{ID_MM_DEVICE_IGNORE}="1"` (neutralise `ModemManager`) et `SUBSYSTEM=="tty", ATTRS{idVendor}=="<vid>", TAG+="uaccess"` (accès utilisateur sans relogin `dialout`).
+  - Installation en un seul prompt Polkit via `pkexec /bin/sh <abs_path>/scripts/install_udev_rule.sh` (script à chemin fixe sans paramètre résolvant la règle via `dirname "$0"`).
+- **`nvs_builder.py`** :
+  - Génère le SSID `WT9011-Relay-XXXX` (4 derniers chiffres hex majuscules de la MAC) et un mot de passe WPA2 aléatoire (16 caractères alphanumériques, ≥ 95 bits d'entropie).
+  - Enveloppe `esp-idf-nvs-partition-gen` (version 2, taille `0x5000` = 20 Ko) pour produire une partition NVS officielle contenant le namespace `wt9011` (`ssid`, `pass`).
+  - `is_board_provisioned(part_header_32b, nvs_page0_4k)` vérifie le magic de table de partitions (`0xaa50`), l'état de page (`ACTIVE`/`FULL`), le bitmap d'entrées 2-bits (`0b10` written) et l'entrée namespace `wt9011` (`ns_index=0`, `type=0x01`).
+- **`release_client.py`** :
+  - Interroge `https://api.github.com/repos/smilebob/wt9011dcl-gnome/releases` (surchargeable par `WT9011_FIRMWARE_REPO`) et filtre la première release stable dont le tag commence par `firmware-v`.
+  - Cache `ETag` (`releases_meta.json`, HTTP 304), gestionnaire de redirection HTTPS limité à la liste blanche (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), vérification SHA-256 via `SHA256SUMS.txt` avant renommage atomique dans `$XDG_CACHE_HOME/wt9011dcl-gnome/firmware/<tag>/`, et repli cache sur HTTP 403 / hors-ligne.
+- **`flasher.py`** :
+  - `detect_chip(port)` gère un backoff borné (15 s) sur `/dev/ttyACM*` en cas de contention `ModemManager` puis lit `0x8000` (32 octets) et `0x9000` (4096 octets) via `esptool read_flash`.
+  - `patch_nvs_into_merged()` injecte la partition NVS à `0x9000` dans `esp32-<s3|c3>-merged.bin` sans mutation ; l'image patchée est écrite dans un fichier temporaire `0600` sous `$XDG_RUNTIME_DIR` (repli `tempfile.gettempdir()`) détruit en `finally`.
+  - 3 modes : `setup` (`0x0`, binaire fusionné patché), `update` (`0x10000`, `app.bin`, refuse une carte vierge sans `--force`), `nvs-only` (`0x9000`).
+- **`wifi_provisioner.py`** :
+  - `wait_for_ssid()` (`nmcli device wifi rescan` + polling), `configure_nmcli_softap()` idempotent (`ipv4.never-default yes`, `connection.autoconnect no`), `connect_existing_softap()` (mode `update` préservant le profil), et `probe_relay_udp()` sur port local éphémère (`WTHB` → `WTOK`).
+- **Firmware & CI (`.github/workflows/build-esp32-firmware.yml` + `firmware/esp32_relay/scripts/merge_firmware.py`)** :
+  - Table de partitions `min_spiffs.csv` (`nvs` `0x9000` 20 Ko, `otadata` `0xe000`, `app0` `0x10000` 1,9 Mo), `platform = espressif32@6.9.0`, `flash_mode = dio`.
+  - `merge_firmware.py` vérifie que `firmware.bin < 90 %` de `app0` et produit `dist/esp32-<s3|c3>-app.bin` et `dist/esp32-<s3|c3>-merged.bin` (`esptool merge_bin` combinant `FLASH_EXTRA_IMAGES` + `0x10000 firmware.bin`).
+  - En build `WT9011_RELEASE_BUILD=1`, `main.cpp` exclut `secrets.h`/`secrets.h.example` et reste inactif (`g_unprovisioned = true`) tant que NVS `wt9011` est vide.
+  - Le workflow GitHub Actions compile S3/C3, génère `SHA256SUMS.txt`, publie les 5 fichiers en GitHub Release sur push de tag `firmware-v*` et en artefacts de workflow sur `workflow_dispatch`.
 
 ---
 
@@ -279,7 +309,7 @@ Base stockée dans `$XDG_DATA_HOME/wt9011dcl-gnome/equine.db` (`PRAGMA foreign_k
 # Compilation syntaxique complète
 python3 -m compileall -q main.py src tests
 
-# Suite complète (20 tests unitaires + intégration E2E 5+1 séances)
+# Suite complète (40 tests unitaires + intégration E2E 5+1 séances)
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # Si pytest / ruff installés (cf. pyproject.toml)
@@ -292,7 +322,8 @@ cd firmware/esp32_relay && pio run
 
 | Fichier de test | Périmètre couvert |
 | :--- | :--- |
-| `tests/test_acquisition.py` | Filtrage `0x61` vs `0x71`, non-fuite métadonnées, dispatch sans perte `BLEManager` sous GTK saturé, concurrence `DataRecorder`, décodage UDP 19 B + redondance $k=2$ + reboot `boot_id` + boucle UDP localhost. |
+| `tests/test_acquisition.py` | Filtrage `0x61` vs `0x71`, non-fuite métadonnées, dispatch sans perte `BLEManager` sous GTK saturé, concurrence `DataRecorder`, décodage UDP 19 B + redondance $k=2$ + reboot `boot_id` + ACK `WTOK` + boucle UDP localhost. |
+| `tests/test_esp32_setup.py` | Génération NVS v2 & contrat binaire `is_board_provisioned`, liste blanche HTTPS + cache `ETag`/304 + SHA-256 + repli HTTP 403, `esptool` mocké (backoff `ModemManager`, fichier `0600`, progression, `SIGTERM`, refus `update` sur carte vierge), `pkexec` unique, `nmcli` idempotent + `connect_existing_softap`, sonde UDP `WTHB`→`WTOK`, CLI `update`. |
 | `tests/test_equine_dsp.py` | `SignalQualityMonitor` (`seq_num` & `Δt`), calibration inclinée + rejet mouvement + glissement `> 7°`, hystérésis virages, 4 allures, pied de galop + contre-galop, trot enlevé 1 vs 2 diagonaux + plancher $\sigma_{\min}$ + `WARNING`/`ALERT`, moteur threadé. |
 | `tests/test_horse_store.py` | CRUD SQLite, `ON DELETE CASCADE`, isolation multi-chevaux, exclusion `valid_for_baseline=0`, fenêtre glissante 10 séances. |
 | `tests/test_equine_integration.py` | Relecture E2E de 5 séances CSV symétriques + 1 asymétrique via `CSVReplaySource` → `EquineLocomotionEngine` → `HorseStore` (0 perte, `LEARNING` → `ALERT`, non-contamination). |

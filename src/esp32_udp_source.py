@@ -2,7 +2,7 @@
 Unidirectional ESP32-C3/S3 SoftAP UDP TelemetrySource.
 
 Wire format (UDP port 5555, little-endian):
-  Header (20 bytes): struct '<2sHIQbBB'
+  Header (19 bytes): struct '<2sHIQbBB'
     - magic       (2s)     : b'WT' (0x57 0x54)
     - boot_id     (uint16) : random ID per ESP32 boot (detects mid-session reboot)
     - seq         (uint32) : monotonic sequence number of the newest frame in datagram
@@ -35,6 +35,7 @@ UDP_HEADER_FMT = "<2sHIQbBB"
 UDP_HEADER_SIZE = struct.calcsize(UDP_HEADER_FMT)
 UDP_MAGIC = b"WT"
 HEARTBEAT_PAYLOAD = b"WTHB"
+HEARTBEAT_ACK_PAYLOAD = b"WTOK"
 MAX_FRAME_COUNT = 3
 EXPECTED_FRAME_LEN = 20
 DEDUP_WINDOW_SIZE = 64
@@ -138,6 +139,8 @@ class ESP32UDPSource(TelemetrySource):
 
     def parse_datagram(self, raw: bytes) -> List[SensorData]:
         """Validates, deduplicates, and decodes a single ESP32 UDP datagram."""
+        if raw == HEARTBEAT_ACK_PAYLOAD:
+            return []
         if len(raw) < UDP_HEADER_SIZE:
             self.malformed_count += 1
             return []

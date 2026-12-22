@@ -1,0 +1,20 @@
+# WT9011DCL Monitor — Linux udev rules for ESP32-S3 / ESP32-C3 USB-to-serial & Native USB
+# Grants local session user access (uaccess) and prevents ModemManager from probing ESP32 TTY ports.
+#
+# VIDs:
+#   303a - Espressif Systems (ESP32-S3 / ESP32-C3 Native USB JTAG/Serial)
+#   10c4 - Silicon Labs (CP210x)
+#   1a86 - QinHeng Electronics (CH340 / CH341 / CH9102)
+#   0403 - FTDI (FT232R / FT2232)
+
+# Suppress ModemManager probing on USB device level
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="usb", ATTR{idVendor}=="10c4", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0403", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Grant active local user session access to serial TTY nodes without requiring dialout group relogin
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", TAG+="uaccess"

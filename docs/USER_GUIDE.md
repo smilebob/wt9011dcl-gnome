@@ -85,26 +85,76 @@ Le Mode Coach propose 4 sources interchangeables dans le menu déroulant **Sourc
   3. Revenez dans **Mode Coach** et sélectionnez **BLE direct PC**.
 
 ### 4.2. Relais matériel ESP32 (UDP 5555) — recommandé en carrière 20×60 m
-Le relais ESP32-S3 (ou ESP32-C3) est porté sur la sangle ou dans une poche du cavalier (à < 2 m du capteur BLE) et retransmet le flux en Wi-Fi UDP vers le PC du coach au bord de la carrière.
+Le relais **ESP32-S3** (recommandé) ou **ESP32-C3** est porté sur la sangle ou dans une poche du cavalier (à < 2 m du capteur BLE) et retransmet le flux en Wi-Fi UDP vers le PC du coach au bord de la carrière.
 
-#### Première mise en service du relais ESP32
-1. Copiez `firmware/esp32_relay/include/secrets.h.example` vers `firmware/esp32_relay/include/secrets.h` et choisissez un mot de passe WPA2 personnel (≥ 8 caractères).
-2. Flashez la carte avec PlatformIO :
-   ```bash
-   cd firmware/esp32_relay
-   pio run -e esp32-s3-devkitc-1 -t upload
-   ```
-3. Allumez le WT9011DCL et l'ESP32 : l'ESP32 se connecte automatiquement au capteur BLE et crée le réseau Wi-Fi `WT9011-Relay`.
+#### Configurer un ESP32 neuf sans terminal (pas-à-pas illustré)
 
-#### Configuration Linux NetworkManager (à faire une seule fois)
-Comme le point d'accès `WT9011-Relay` ne fournit pas d'accès Internet, empêchez NetworkManager de déconnecter le PC :
-```bash
-nmcli connection modify "WT9011-Relay" ipv4.never-default yes
+Aucune ligne de commande ni installation d'outil de compilation n'est nécessaire : l'application embarque un **assistant guidé en 5 étapes**.
+
+```mermaid
+flowchart LR
+    S1["1. Brancher ESP32 en USB"] --> S2["2. Détection auto S3/C3\n& état vierge / configuré"]
+    S2 --> S3["3. Téléchargement SHA-256\n& Flash automatique"]
+    S3 --> S4["4. Connexion Wi-Fi\nWT9011-Relay-XXXX"]
+    S4 --> S5["5. Sonde UDP WTOK\nRelais prêt !"]
 ```
 
+##### Checklist matérielle avant de commencer
+- **Câble USB de données** : utilisez un câble capable de transférer des données (beaucoup de câbles USB-C de chargeur ne transportent que l'alimentation et ne font apparaître aucun port série).
+- **Port USB-C sur ESP32-S3** : certaines cartes DevKitC ont **deux ports USB-C** :
+  ```text
+  ┌──────────────────────────┐
+  │     ESP32-S3 DevKitC     │
+  │   [BOOT]          [RST]  │
+  │                          │
+  │  [USB]          [UART]   │  ← Utilisez "USB" (ou "UART/COM")
+  └──────────────────────────┘
+  ```
+- **Connexion Internet** : requise uniquement la première fois pour télécharger le firmware précompilé depuis GitHub Releases (vérifié par empreinte SHA-256 puis mis en cache localement). Un fichier `.bin` local peut aussi être sélectionné hors-ligne.
+
+##### Les 5 étapes dans l'application
+1. **Ouvrir l'assistant** :
+   - Depuis le menu `☰` → **Configurer un relais ESP32...**, ou
+   - Depuis **Mode Coach** (en choisissant la source **Relais ESP32 (UDP 5555)** → bouton **Configurer ESP32...**), ou
+   - Depuis l'onglet **Aide & Guide** → **Lancer l'assistant ESP32**.
+2. **Étape 1 — Branchement USB & autorisation** :
+   - Branchez votre ESP32 en USB puis cliquez sur **Actualiser**. Le nouveau port apparaît marqué `[NOUVEAU]` (`/dev/ttyACM0` ou `/dev/ttyUSB0`).
+   - Si l'application affiche le bouton **Autoriser le port USB (1 seul mot de passe)**, cliquez dessus et saisissez votre mot de passe système une seule fois : cela installe la règle Linux `udev` (accès port série + exclusion `ModemManager`).
+3. **Étape 2 — Détection automatique** :
+   - L'assistant identifie automatiquement le modèle (**ESP32-S3** ou **ESP32-C3**) et vérifie si la carte est vierge ou déjà configurée :
+     - **Carte vierge** : sélectionne automatiquement la **première installation** (firmware complet + nom Wi-Fi unique `WT9011-Relay-XXXX` + mot de passe aléatoire sécurisé).
+     - **Carte déjà configurée** : sélectionne automatiquement la **mise à jour sans effacer le Wi-Fi** (votre mot de passe existant est conservé). Un bouton secondaire **Réinitialiser le Wi-Fi** permet si besoin de régénérer un nouveau mot de passe.
+4. **Étape 3 — Programmation (Flash)** :
+   - Ne débranchez pas le câble USB pendant la barre de progression.
+   - *Si la connexion au bootloader bloque* : maintenez **BOOT** enfoncé, appuyez brièvement sur **RST**, relâchez **BOOT**, puis cliquez sur **Réessayer**.
+5. **Étapes 4 & 5 — Connexion Wi-Fi & vérification « Relais prêt ! »** :
+   - L'ESP32 redémarre et crée son réseau Wi-Fi `WT9011-Relay-XXXX`. L'assistant configure NetworkManager automatiquement (sans couper votre accès Internet filaire) et affiche le SSID/mot de passe copiables lors d'une première installation.
+   - L'étape 5 envoie une sonde UDP (`WTHB` → `WTOK`) et affiche **Relais prêt !**.
+
+##### Dépannage visuel rapide de l'assistant
+| Situation | Action à effectuer |
+| :--- | :--- |
+| **Aucun port série n'apparaît** | Changez de câble USB (câble charge-only) ou essayez l'autre port USB-C de l'ESP32-S3. |
+| **Port occupé (`ModemManager`) ou accès refusé** | Cliquez sur **Autoriser le port USB** à l'étape 1, puis débranchez et rebranchez la carte. |
+| **Le flash ne démarre pas** | Maintenez **BOOT**, appuyez 1 seconde sur **RST**, relâchez **BOOT**, puis relancez. |
+| **Le Wi-Fi `WT9011-Relay-XXXX` n'apparaît pas** | Appuyez brièvement sur **RST** (ou débranchez/rebranchez l'USB) puis cliquez sur **Réessayer le Wi-Fi**. |
+
+> **Mode avancé (ligne de commande, optionnel)** : les utilisateurs avancés disposent exactement du même moteur en terminal via :
+> ```bash
+> python3 -m src.esp32_setup --help
+> # Installation ou mise à jour auto-détectée :
+> python3 -m src.esp32_setup
+> # Installation règle udev seule / test sonde UDP seul :
+> python3 -m src.esp32_setup --install-udev
+> python3 -m src.esp32_setup --probe-only
+> # Mode hors-ligne avec binaire local :
+> python3 -m src.esp32_setup --mode setup --bin ~/esp32-s3-merged.bin
+> ```
+
 #### Utilisation en séance
-1. Connectez le PC au Wi-Fi `WT9011-Relay`.
-2. Dans **Mode Coach**, choisissez **Relais ESP32 (UDP 5555)** et démarrez la séance : le PC s'enregistre automatiquement auprès de l'ESP32 (paquet `WTHB`).
+1. Allumez le capteur WT9011DCL et alimentez l'ESP32 (batterie USB / powerbank).
+2. Connectez le PC au Wi-Fi `WT9011-Relay-XXXX`.
+3. Dans **Mode Coach**, choisissez **Relais ESP32 (UDP 5555)** et démarrez la séance : le PC s'enregistre automatiquement auprès de l'ESP32 (paquet `WTHB`).
 
 ### 4.3. Simulateur hors-ligne
 Génère un flux synthétique à 50 Hz pour tester l'interface, les courbes et l'enregistrement CSV sans aucun matériel connecté.
@@ -205,7 +255,7 @@ Pour sauvegarder tout votre historique, copiez simplement le dossier `~/.local/s
 | :--- | :--- | :--- |
 | **Capteur introuvable au scan BLE** | Bluetooth Linux désactivé, batterie capteur vide ou déjà connecté à un téléphone | Vérifiez `bluetoothctl power on`, fermez l'app WitMotion sur téléphone, rechargez le capteur. |
 | **`SIGNAL DÉGRADÉ` en BLE direct** | Distance trop grande ou corps du cheval entre le capteur et le PC | Utilisez le relais matériel **ESP32-S3/C3** pour la carrière. |
-| **Le PC se déconnecte du Wi-Fi `WT9011-Relay`** | NetworkManager coupe les réseaux sans Internet | Exécutez `nmcli connection modify "WT9011-Relay" ipv4.never-default yes`. |
+| **Le PC se déconnecte du Wi-Fi `WT9011-Relay-XXXX`** | NetworkManager coupe les réseaux sans Internet | Relancez l'étape Wi-Fi de l'assistant ou exécutez `nmcli connection modify "WT9011-Relay-XXXX" ipv4.never-default yes`. |
 | **Calibration 3 s échoue systématiquement** | Le cheval bouge ou piétine pendant les 3 s ($\text{std}(\|A\|) > 0{,}05\,g$) | Immobilisez complètement le cheval avant de cliquer sur **Calibrer (3 s)**. |
 | **Pied de galop inversé (`GAUCHE` au lieu de `DROIT`)** | Capteur monté à l'envers sur la sangle | Vérifiez que le port USB-C / repère `+X` pointe bien **vers le poitrail (avant)**. |
 | **Badge `Biais diagonal non isolé` persistant** | Une seule main / un seul diagonal travaillé au trot en ligne droite | Changez de main et effectuez au moins 4 foulées de trot en ligne droite sur l'autre diagonal. |

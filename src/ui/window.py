@@ -91,6 +91,7 @@ class MainWindow(Adw.ApplicationWindow):
         menu.append_section(None, nav_section)
 
         calib_section = Gio.Menu()
+        calib_section.append("📡 Configurer un relais ESP32...", "app.open_esp32_wizard")
         calib_section.append("⚡ Calibrer Accéléromètre (A plat)", "app.calibrate_accel")
         calib_section.append("🔄 Calibrer Gyroscope (Zéro)", "app.calibrate_gyro")
         calib_section.append("🧲 Calibrer Magnétomètre (Boussole 3D)", "app.calibrate_mag")

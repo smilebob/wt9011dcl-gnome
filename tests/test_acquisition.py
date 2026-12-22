@@ -12,7 +12,12 @@ import threading
 import unittest
 
 from src.ble_manager import BLEManager
-from src.esp32_udp_source import ESP32UDPSource, UDP_HEADER_FMT, UDP_MAGIC
+from src.esp32_udp_source import (
+    ESP32UDPSource,
+    HEARTBEAT_ACK_PAYLOAD,
+    UDP_HEADER_FMT,
+    UDP_MAGIC,
+)
 from src.protocol import SensorData, WitMotionParser
 from src.recorder import CSV_HEADERS, DataRecorder
 
@@ -163,6 +168,11 @@ class TestESP32UDPSource(unittest.TestCase):
         self.assertEqual(src.reboot_count, 1)
         self.assertEqual([p.seq_num for p in out], [0])
         self.assertEqual(out[0].boot_id, 2)
+
+    def test_heartbeat_ack_ignored_without_malformed_increment(self):
+        src = ESP32UDPSource()
+        self.assertEqual(src.parse_datagram(HEARTBEAT_ACK_PAYLOAD), [])
+        self.assertEqual(src.malformed_count, 0)
 
     def test_malformed_datagrams_rejected(self):
         src = ESP32UDPSource()

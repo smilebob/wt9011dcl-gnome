@@ -46,6 +46,27 @@ class HelpView(Gtk.ScrolledWindow):
         overview_group.add(row_start)
         main_box.append(overview_group)
 
+        # 1b. ESP32 Relay Zero-CLI Onboarding Group
+        esp32_group = Adw.PreferencesGroup()
+        esp32_group.set_title("📡 Relais Wi-Fi ESP32-S3 / ESP32-C3 (Sans ligne de commande)")
+        esp32_group.set_description(
+            "Configurez ou mettez à jour une carte ESP32 vierge directement depuis l'application "
+            "(détection automatique, téléchargement GitHub vérifié SHA-256, provisionnement Wi-Fi)."
+        )
+
+        row_wizard = Adw.ActionRow(
+            title="Assistant de configuration ESP32",
+            subtitle="Branchez la carte ESP32-S3 ou ESP32-C3 en USB et suivez les 5 étapes guidées. Guide détaillé : docs/USER_GUIDE.md."
+        )
+        row_wizard.add_prefix(Gtk.Image.new_from_icon_name("network-wireless-symbolic"))
+        wizard_btn = Gtk.Button(label="Lancer l'assistant ESP32")
+        wizard_btn.add_css_class("suggested-action")
+        wizard_btn.set_valign(Gtk.Align.CENTER)
+        wizard_btn.set_action_name("app.open_esp32_wizard")
+        row_wizard.add_suffix(wizard_btn)
+        esp32_group.add(row_wizard)
+        main_box.append(esp32_group)
+
         # 2. Chapter 3.3 Datasheet Axial Direction & Right Hand Rule Card
         axial_group = Adw.PreferencesGroup()
         axial_group.set_title("📍 Chapitre 3.3 du Datasheet : Direction Axiale et Règle de la Main Droite")

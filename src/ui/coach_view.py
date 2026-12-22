@@ -95,6 +95,11 @@ class CoachView(Gtk.Box):
         self.csv_btn.connect("clicked", self._on_choose_csv_clicked)
         bar.append(self.csv_btn)
 
+        self.esp32_wizard_btn = Gtk.Button(label="Configurer ESP32...")
+        self.esp32_wizard_btn.set_visible(False)
+        self.esp32_wizard_btn.set_action_name("app.open_esp32_wizard")
+        bar.append(self.esp32_wizard_btn)
+
         spacer = Gtk.Box()
         spacer.set_hexpand(True)
         bar.append(spacer)
@@ -282,6 +287,7 @@ class CoachView(Gtk.Box):
     def _on_source_dropdown_changed(self, _dd, _pspec) -> None:
         key = self.get_selected_source_key()
         self.csv_btn.set_visible(key == "csv_replay")
+        self.esp32_wizard_btn.set_visible(key == "esp32_udp")
         self._on_source_changed(key, self._selected_csv_path)
 
     def _on_choose_csv_clicked(self, _btn) -> None:

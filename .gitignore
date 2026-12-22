@@ -25,4 +25,5 @@ env/
 
 # ESP32 PlatformIO build & local Wi-Fi credentials
 firmware/esp32_relay/.pio/
+firmware/esp32_relay/dist/
 firmware/esp32_relay/include/secrets.h

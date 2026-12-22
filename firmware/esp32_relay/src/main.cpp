@@ -11,15 +11,18 @@
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 
+#ifndef WT9011_RELEASE_BUILD
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
 #include "secrets.h.example"
+#endif
 #endif
 
 static constexpr uint16_t UDP_PORT = 5555;
@@ -55,6 +58,7 @@ static uint16_t g_boot_id = 0;
 static uint32_t g_seq = 0;
 static uint8_t g_ring[REDUNDANCY_WINDOW][FRAME_LEN];
 static uint8_t g_ring_filled = 0;
+static bool g_unprovisioned = false;
 
 static NimBLEClient* g_client = nullptr;
 static NimBLEAdvertisedDevice* g_target_device = nullptr;
@@ -185,6 +189,9 @@ static void poll_udp_heartbeat() {
             peer_ip = udp.remoteIP();
             peer_port = udp.remotePort();
             last_heartbeat_ms = millis();
+            udp.beginPacket(peer_ip, peer_port);
+            udp.write(reinterpret_cast<const uint8_t*>("WTOK"), 4);
+            udp.endPacket();
             if (!peer_known) {
                 peer_known = true;
                 Serial.printf("[UDP] Registered PC peer %s:%u\n", peer_ip.toString().c_str(), peer_port);
@@ -201,12 +208,35 @@ void setup() {
     Serial.begin(115200);
     g_boot_id = static_cast<uint16_t>(esp_random() & 0xFFFF);
 
+    Preferences prefs;
+    String ap_ssid;
+    String ap_pass;
+    if (prefs.begin("wt9011", true)) {
+        ap_ssid = prefs.getString("ssid", "");
+        ap_pass = prefs.getString("pass", "");
+        prefs.end();
+    }
+
+#ifdef WT9011_RELEASE_BUILD
+    if (ap_ssid.isEmpty() || ap_pass.length() < 8) {
+        g_unprovisioned = true;
+        Serial.println("[WiFi] Unprovisioned release firmware (missing NVS 'wt9011' ssid/pass).");
+        Serial.println("[WiFi] Run the WT9011DCL Monitor ESP32 setup wizard to provision credentials.");
+        return;
+    }
+#else
+    if (ap_ssid.isEmpty() || ap_pass.length() < 8) {
+        ap_ssid = WIFI_AP_SSID;
+        ap_pass = WIFI_AP_PASS;
+    }
+#endif
+
     WiFi.mode(WIFI_AP);
     WiFi.setSleep(false);
-    WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
+    WiFi.softAP(ap_ssid.c_str(), ap_pass.c_str());
     udp.begin(UDP_PORT);
     Serial.printf("[WiFi] SoftAP '%s' ready at %s:%u (boot_id=%u)\n",
-                  WIFI_AP_SSID, WiFi.softAPIP().toString().c_str(), UDP_PORT, g_boot_id);
+                  ap_ssid.c_str(), WiFi.softAPIP().toString().c_str(), UDP_PORT, g_boot_id);
 
     NimBLEDevice::init("WT9011-Relay");
     NimBLEDevice::setPower(ESP_PWR_LVL_P9);
@@ -219,6 +249,11 @@ void setup() {
 }
 
 void loop() {
+    if (g_unprovisioned) {
+        delay(1000);
+        return;
+    }
+
     poll_udp_heartbeat();
 
     if (g_do_connect) {
