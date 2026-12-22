@@ -70,6 +70,10 @@ class WT9011Application(Adw.Application):
         logger.info("Configuration des actions de menu...")
 
         # Navigation actions
+        goto_coach_action = Gio.SimpleAction.new("goto_coach", None)
+        goto_coach_action.connect("activate", lambda a, p: win.show_page("coach"))
+        self.add_action(goto_coach_action)
+
         goto_scan_action = Gio.SimpleAction.new("goto_scan", None)
         goto_scan_action.connect("activate", lambda a, p: win.show_page("scanner"))
         self.add_action(goto_scan_action)

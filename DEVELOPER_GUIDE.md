@@ -267,3 +267,29 @@ PYTHONUNBUFFERED=1 python3 main.py
 # Consulter les 50 dernières lignes de logs
 tail -n 50 ~/.local/share/wt9011dcl-gnome/app.log
 ```
+
+---
+
+## 10. Architecture Mode Coach Équin (Acquisition sans perte, DSP NumPy, SQLite & ESP32)
+
+### 10.1. Abstraction `TelemetrySource` & Enregistreur Asynchrone
+- **`src/telemetry_source.py`** unifie `BLEManager`, `ESP32UDPSource` et `CSVReplaySource` autour de callbacks sans perte émettant `SensorData`.
+- **`src/protocol.py`** positionne `is_imu_frame = True` uniquement sur les trames IMU primaires (`0x61`, `0x51`, `0x52`) et `False` sur les réponses de registres `0x71`, évitant tout doublon dans le pipeline DSP et le CSV.
+- **`src/recorder.py`** découple l'ingestion (`add_sample` via `queue.Queue.put_nowait`) de l'écriture disque sur un thread dédié (`csv-recorder-writer`), évitant de bloquer la boucle BLE/UDP lors des `flush()`.
+
+### 10.2. Protocole UDP ESP32 (`src/esp32_udp_source.py` & `firmware/esp32_relay/`)
+- **Découverte unicast** : le PC envoie `b"WTHB"` toutes les 2 s sur `192.168.4.1:5555` ; l'ESP32 enregistre le pair (timeout 10 s).
+- **En-tête binaire 19 octets** (`struct '<2sHIQbBB'`) : `magic ('WT')`, `boot_id (uint16)`, `seq (uint32)`, `esp_ts_us (uint64)`, `rssi (int8)`, `frame_count (1..3)`, `frame_len (20)`, suivi de `frame_count * 20` octets `0x61` (plus ancien en premier) pour récupérer les micro-pertes Wi-Fi sans blocage TCP.
+- **Compilation firmware** : copier `firmware/esp32_relay/include/secrets.h.example` vers `secrets.h`, puis lancer `cd firmware/esp32_relay && pio run`.
+
+### 10.3. Pipeline DSP Équin (`src/equine/`) & SQLite (`src/storage/horse_store.py`)
+- **`models.py`** : énumérations, `AnatomicalSample`, `DSPConfig` (tous seuils configurables), `LocomotionSnapshot`, `SessionSummary`.
+- **`dsp.py`** : biquads Butterworth d'ordre 2 en NumPy pur (adaptés à $f_s$ mesuré), `SignalQualityMonitor`, `MountingCalibrator` (repère `+X` avant, détection glissement `> 7°` + adaptation lente bornée), `TrackSegmenter`, `GaitClassifier`, `CanterLeadDetector` (+ contre-galop) et `SymmetryAnalyzer` (atténuation trot enlevé sur 2 diagonaux, plancher $\sigma_{\min} = 0{,}03$).
+- **`engine.py`** : `EquineLocomotionEngine` sur thread dédié (`queue.Queue(maxsize=512)`), émettant vers `CoachView` à 8 Hz.
+- **`horse_store.py`** : 2 tables SQLite (`horses`, `sessions`, `ON DELETE CASCADE`, `PRAGMA user_version = 1`) dans `~/.local/share/wt9011dcl-gnome/equine.db`. Les séances en alerte ou avec glissement sont automatiquement exclues de la référence (`valid_for_baseline = 0`).
+
+### 10.4. Exécution des Tests
+```bash
+python3 -m compileall -q main.py src tests
+python3 -m unittest discover -s tests -p "test_*.py" -v
+```

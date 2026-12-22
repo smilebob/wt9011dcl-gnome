@@ -3,6 +3,11 @@ Main Application Window for WT9011DCL GNOME Application.
 Integrates Libadwaita ViewStack navigation, HeaderBar, and Menu actions.
 """
 
+import os
+import time
+from datetime import datetime
+from typing import Optional
+
 import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
@@ -11,9 +16,14 @@ from gi.repository import Gtk, Adw, Gio, GObject
 from ..logger import get_logger
 from ..protocol import SensorData
 from ..ble_manager import BLEManager
+from ..esp32_udp_source import ESP32UDPSource
+from ..csv_replay_source import CSVReplaySource
 from ..simulator import SensorSimulator
 from ..recorder import DataRecorder
+from ..equine.engine import EquineLocomotionEngine
+from ..storage.horse_store import HorseProfile, HorseStore
 
+from .coach_view import CoachView
 from .dashboard import DashboardView
 from .curves_view import CurvesView
 from .orientation_view import OrientationView
@@ -33,12 +43,24 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Core Backend Services
         self.ble_manager = BLEManager()
+        self.esp32_source = ESP32UDPSource(on_ui_data_cb=self._on_sensor_data)
+        self.csv_replay_source = CSVReplaySource(on_ui_data_cb=self._on_sensor_data)
         self.simulator = SensorSimulator()
         self.recorder = DataRecorder()
+        self.horse_store = HorseStore()
+        self.equine_engine = EquineLocomotionEngine()
 
-        # Connect Backend Signals
+        self._active_source_key = "ble"
+        self._coach_session_horse: Optional[HorseProfile] = None
+        self._coach_session_started_at: float = 0.0
+        self._coach_session_csv_path: str = ""
+
+        # Connect Backend Signals (lossless path -> recorder + equine DSP; decimated path -> UI)
         self.ble_manager.add_callback(self._on_sensor_data)
-        self.simulator.add_callback(self._on_sensor_data)
+        self.ble_manager.register_lossless_callback(self._on_lossless_sample)
+        self.esp32_source.register_lossless_callback(self._on_lossless_sample)
+        self.csv_replay_source.register_lossless_callback(self._on_lossless_sample)
+        self.simulator.add_callback(self._on_simulator_data)
 
         self._build_ui()
 
@@ -63,6 +85,7 @@ class MainWindow(Adw.ApplicationWindow):
         menu = Gio.Menu()
 
         nav_section = Gio.Menu()
+        nav_section.append("🐎 Mode Coach Équin", "app.goto_coach")
         nav_section.append("📶 Scanner / Connecter BLE", "app.goto_scan")
         nav_section.append("❓ Aide & Documentation", "app.goto_help")
         menu.append_section(None, nav_section)
@@ -90,6 +113,14 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Instantiate View Pages
         self.dashboard_view = DashboardView()
+        self.coach_view = CoachView(
+            horse_store=self.horse_store,
+            on_source_changed=self._on_coach_source_changed,
+            on_session_toggle=self._on_coach_session_toggle,
+            on_calibrate=self._on_coach_calibrate,
+            on_horse_selected=self._on_coach_horse_selected,
+        )
+        self.equine_engine.set_on_snapshot(self.coach_view.schedule_snapshot_update)
         self.curves_view = CurvesView()
         self.orientation_view = OrientationView()
         self.compass_view = CompassView()
@@ -97,9 +128,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.recording_view = RecordingView(self.recorder)
         self.help_view = HelpView()
 
-        # Add View Pages to ViewStack
+        # Add View Pages to ViewStack (keep "dashboard" as default startup tab)
         page_dash = self.view_stack.add_titled(self.dashboard_view, "dashboard", "Tableau de Bord")
         page_dash.set_icon_name("utilities-system-monitor-symbolic")
+
+        page_coach = self.view_stack.add_titled(self.coach_view, "coach", "Mode Coach")
+        page_coach.set_icon_name("starred-symbolic")
 
         page_curves = self.view_stack.add_titled(self.curves_view, "curves", "Courbes 60FPS")
         page_curves.set_icon_name("media-graph-symbolic")
@@ -161,17 +195,113 @@ class MainWindow(Adw.ApplicationWindow):
         elif isinstance(child, Adw.ToastOverlay):
             child.add_toast(toast)
 
+    def _on_lossless_sample(self, data: SensorData):
+        """Lossless telemetry tap feeding async CSV recorder and equine DSP thread before UI decimation."""
+        self.recorder.add_sample(data)
+        self.equine_engine.enqueue(data)
+
+    def _on_simulator_data(self, data: SensorData):
+        """Preserves recording and equine analysis when running in offline simulation mode."""
+        self._on_lossless_sample(data)
+        self._on_sensor_data(data)
+
     def _on_sensor_data(self, data: SensorData):
-        """Central data handler receiving 60Hz telemetry from BLE/Simulator."""
+        """Decimated GTK UI handler updating the 7 technical views."""
         self.dashboard_view.update_data(data)
         self.curves_view.add_data(data)
         self.orientation_view.set_angles(data.roll, data.pitch, data.yaw)
         self.compass_view.set_data(data)
-        self.recorder.add_sample(data)
+
+    def _on_coach_horse_selected(self, horse: Optional[HorseProfile]):
+        if horse is not None:
+            baseline = self.horse_store.get_horse_baseline(horse.id)
+            self.equine_engine.set_baseline(baseline)
+
+    def _on_coach_source_changed(self, source_key: str, csv_path: Optional[str]):
+        self._active_source_key = source_key
+        if source_key == "csv_replay" and csv_path:
+            self.csv_replay_source.set_csv_path(csv_path)
+
+    def _on_coach_calibrate(self):
+        self.equine_engine.start_calibration()
+        self.show_toast("Calibration 3 s démarrée — maintenir le cheval à l'arrêt.")
+
+    def _on_coach_session_toggle(
+        self,
+        start: bool,
+        horse: Optional[HorseProfile],
+        source_key: str,
+        csv_path: Optional[str],
+    ) -> bool:
+        if start:
+            if horse is None:
+                self.show_toast("Créez ou sélectionnez d'abord un profil cheval.")
+                return False
+            if source_key == "csv_replay" and (not csv_path or not os.path.isfile(csv_path)):
+                self.show_toast("Sélectionnez un fichier CSV valide pour la relecture.")
+                return False
+
+            baseline = self.horse_store.get_horse_baseline(horse.id)
+            self.equine_engine.set_baseline(baseline)
+            self.equine_engine.start()
+
+            self._coach_session_horse = horse
+            self._coach_session_started_at = time.time()
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            target_csv = os.path.join(self.horse_store.sessions_dir_for_horse(horse.id), f"{stamp}.csv")
+            self._coach_session_csv_path = target_csv
+            if source_key != "csv_replay":
+                self.recorder.start_recording(target_csv)
+            else:
+                self._coach_session_csv_path = csv_path or ""
+
+            if source_key == "esp32_udp":
+                self.simulator.stop()
+                self.csv_replay_source.stop()
+                self.esp32_source.start()
+            elif source_key == "csv_replay":
+                self.simulator.stop()
+                self.esp32_source.stop()
+                self.csv_replay_source.set_csv_path(csv_path or "")
+                self.csv_replay_source.start()
+            elif source_key == "simulator":
+                self.esp32_source.stop()
+                self.csv_replay_source.stop()
+                self.simulator.start()
+            else:
+                self.esp32_source.stop()
+                self.csv_replay_source.stop()
+
+            self.show_toast(f"Séance démarrée pour {horse.name} ({source_key}).")
+            return True
+
+        # Stop active session and persist summary
+        self.esp32_source.stop()
+        self.csv_replay_source.stop()
+        if self.recorder.is_recording:
+            self.recorder.stop_recording()
+        summary = self.equine_engine.stop()
+        if self._coach_session_horse is not None:
+            self.horse_store.save_session(
+                horse_id=self._coach_session_horse.id,
+                started_at=self._coach_session_started_at,
+                ended_at=time.time(),
+                source_type=source_key,
+                csv_path=self._coach_session_csv_path,
+                summary=summary,
+            )
+            self.show_toast(
+                f"Séance enregistrée ({summary.stride_count} foulées, référence={'oui' if summary.valid_for_baseline else 'non'})."
+            )
+        self._coach_session_horse = None
+        return True
 
     def _on_close_request(self, win):
         logger.info("Fermeture de la fenêtre principale. Arrêt des services backend...")
+        self.esp32_source.stop()
+        self.csv_replay_source.stop()
         self.simulator.stop()
+        self.equine_engine.stop()
         self.recorder.stop_recording()
         self.ble_manager.shutdown()
         return False

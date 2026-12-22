@@ -1,8 +1,9 @@
 """
 Data Recording Subsystem for Exporting WT9011DCL Telemetry to CSV Files.
 
-Supports real-time writing of all 9-axis sensor channels (Acceleration, Gyroscope, Euler Angles,
-Magnetometer, Quaternions, Temperature, Battery) to timestamped CSV files.
+Decouples real-time sample ingestion (O(1) non-blocking queue) from disk I/O
+(dedicated background writer thread) so BLE/UDP acquisition threads never stall
+on filesystem flushes.
 
 Author: Antigravity AI Team
 License: GPLv3
@@ -10,94 +11,155 @@ License: GPLv3
 
 import csv
 import os
+import queue
+import threading
 import time
-from typing import Optional, List
+from typing import Optional
 
 from .logger import get_logger
 from .protocol import SensorData
 
 logger = get_logger("recorder")
 
+CSV_HEADERS = [
+    "Timestamp_Epoch",
+    "Elapsed_Sec",
+    "Accel_X_g",
+    "Accel_Y_g",
+    "Accel_Z_g",
+    "Norm_Accel_g",
+    "Gyro_X_deg_s",
+    "Gyro_Y_deg_s",
+    "Gyro_Z_deg_s",
+    "Norm_Gyro_deg_s",
+    "Roll_deg",
+    "Pitch_deg",
+    "Yaw_deg",
+    "Mag_X_uT",
+    "Mag_Y_uT",
+    "Mag_Z_uT",
+    "Norm_Mag_uT",
+    "Quat_Q0",
+    "Quat_Q1",
+    "Quat_Q2",
+    "Quat_Q3",
+    "Temp_C",
+    "Battery_V",
+    "Battery_Pct",
+]
+
 
 class DataRecorder:
-    """Handles logging and exporting telemetry data streams to CSV files."""
+    """Handles asynchronous, thread-safe logging of telemetry streams to CSV files."""
 
-    def __init__(self):
+    def __init__(self, max_queue_size: int = 4096):
         self.is_recording = False
         self.file_path: Optional[str] = None
-        self.file_handle = None
-        self.csv_writer = None
         self.start_time: float = 0.0
         self.sample_count = 0
+        self.dropped_count = 0
+
+        self._max_queue_size = max_queue_size
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[Optional[SensorData]] = queue.Queue(maxsize=max_queue_size)
+        self._writer_thread: Optional[threading.Thread] = None
+        self._file_handle = None
+        self._csv_writer = None
 
     def start_recording(self, target_path: str) -> bool:
-        """Starts CSV recording to a specified target file path.
+        """Starts asynchronous CSV recording to a specified target file path."""
+        with self._lock:
+            if self.is_recording:
+                return False
+            try:
+                folder = os.path.dirname(target_path)
+                if folder:
+                    os.makedirs(folder, exist_ok=True)
 
-        Args:
-            target_path: Absolute destination filepath for the .csv file.
+                self.file_path = target_path
+                self._file_handle = open(target_path, "w", newline="", encoding="utf-8")
+                self._csv_writer = csv.writer(self._file_handle)
+                self._csv_writer.writerow(CSV_HEADERS)
+                self._file_handle.flush()
 
-        Returns:
-            True if recording started successfully, False otherwise.
-        """
-        try:
-            folder = os.path.dirname(target_path)
-            if folder:
-                os.makedirs(folder, exist_ok=True)
+                self.start_time = time.time()
+                self.sample_count = 0
+                self.dropped_count = 0
+                self._queue = queue.Queue(maxsize=self._max_queue_size)
+                self.is_recording = True
 
-            self.file_path = target_path
-            self.file_handle = open(target_path, "w", newline="", encoding="utf-8")
-            self.csv_writer = csv.writer(self.file_handle)
+                self._writer_thread = threading.Thread(
+                    target=self._writer_loop,
+                    name="csv-recorder-writer",
+                    daemon=True,
+                )
+                self._writer_thread.start()
+                logger.info(f"Enregistrement CSV asynchrone démarré dans {target_path}")
+                return True
 
-            # CSV Column Header
-            headers = [
-                "Timestamp_Epoch",
-                "Elapsed_Sec",
-                "Accel_X_g",
-                "Accel_Y_g",
-                "Accel_Z_g",
-                "Norm_Accel_g",
-                "Gyro_X_deg_s",
-                "Gyro_Y_deg_s",
-                "Gyro_Z_deg_s",
-                "Norm_Gyro_deg_s",
-                "Roll_deg",
-                "Pitch_deg",
-                "Yaw_deg",
-                "Mag_X_uT",
-                "Mag_Y_uT",
-                "Mag_Z_uT",
-                "Norm_Mag_uT",
-                "Quat_Q0",
-                "Quat_Q1",
-                "Quat_Q2",
-                "Quat_Q3",
-                "Temp_C",
-                "Battery_V",
-                "Battery_Pct"
-            ]
-            self.csv_writer.writerow(headers)
-            self.file_handle.flush()
+            except Exception as err:
+                logger.error(f"Échec d'ouverture du fichier CSV: {err}")
+                self.is_recording = False
+                self._close_file_locked()
+                return False
 
-            self.start_time = time.time()
-            self.sample_count = 0
-            self.is_recording = True
-            logger.info(f"Enregistrement CSV démarré dans {target_path}")
-            return True
-
-        except Exception as err:
-            logger.error(f"Échec d'ouverture du fichier CSV: {err}")
-            self.is_recording = False
-            return False
-
-    def add_sample(self, data: SensorData):
-        """Writes a single SensorData sample row to the open CSV file.
-
-        Args:
-            data: SensorData telemetry sample.
-        """
-        if not self.is_recording or not self.csv_writer or not self.file_handle:
+    def add_sample(self, data: SensorData) -> None:
+        """Enqueues a primary IMU SensorData sample without blocking the caller thread."""
+        if not self.is_recording or not data.is_imu_frame:
             return
+        try:
+            self._queue.put_nowait(data)
+        except queue.Full:
+            self.dropped_count += 1
+            if self.dropped_count % 100 == 1:
+                logger.warning(f"File CSV pleine : {self.dropped_count} échantillon(s) perdu(s).")
 
+    def stop_recording(self) -> int:
+        """Stops CSV recording, flushes all queued samples, and closes the file."""
+        with self._lock:
+            if not self.is_recording:
+                return 0
+            self.is_recording = False
+            writer_thread = self._writer_thread
+            self._writer_thread = None
+
+        # Signal writer thread to drain remaining items and exit
+        self._queue.put(None)
+        if writer_thread and writer_thread.is_alive():
+            writer_thread.join(timeout=5.0)
+
+        with self._lock:
+            total = self.sample_count
+            self._close_file_locked()
+
+        logger.info(f"Enregistrement CSV terminé. Total: {total} échantillon(s) enregistrés.")
+        return total
+
+    def _writer_loop(self) -> None:
+        """Background thread draining queued samples and flushing in batches."""
+        while True:
+            item = self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                break
+            self._write_row(item)
+            self._queue.task_done()
+
+            # Drain any immediately available items as a batch before next flush check
+            while True:
+                try:
+                    next_item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if next_item is None:
+                    self._queue.task_done()
+                    return
+                self._write_row(next_item)
+                self._queue.task_done()
+
+    def _write_row(self, data: SensorData) -> None:
+        if not self._csv_writer or not self._file_handle:
+            return
         try:
             elapsed = data.timestamp - self.start_time
             row = [
@@ -124,37 +186,21 @@ class DataRecorder:
                 f"{data.q3:.4f}",
                 f"{data.temperature:.1f}",
                 f"{data.battery_v:.2f}",
-                data.battery_pct
+                data.battery_pct,
             ]
-            self.csv_writer.writerow(row)
+            self._csv_writer.writerow(row)
             self.sample_count += 1
-
             if self.sample_count % 50 == 0:
-                self.file_handle.flush()
-
+                self._file_handle.flush()
         except Exception as err:
             logger.error(f"Erreur d'écriture d'échantillon CSV: {err}")
 
-    def stop_recording(self) -> int:
-        """Stops CSV recording and closes the file.
-
-        Returns:
-            Total number of samples written to disk.
-        """
-        if not self.is_recording:
-            return 0
-
-        self.is_recording = False
-        total = self.sample_count
-
-        if self.file_handle:
+    def _close_file_locked(self) -> None:
+        if self._file_handle:
             try:
-                self.file_handle.flush()
-                self.file_handle.close()
+                self._file_handle.flush()
+                self._file_handle.close()
             except Exception as err:
                 logger.error(f"Erreur de fermeture CSV: {err}")
-
-        self.file_handle = None
-        self.csv_writer = None
-        logger.info(f"Enregistrement CSV terminé. Total: {total} échantillon(s) enregistrés.")
-        return total
+        self._file_handle = None
+        self._csv_writer = None

@@ -1,6 +1,6 @@
 # Application Moniteur GNOME pour Capteur Bluetooth WT9011DCL
 
-Application native pour le bureau **GNOME** (développée avec **Python 3**, **GTK4**, **Libadwaita**, **Matplotlib** et **Bleak**) permettant d'interfacer et d'afficher en temps réel sous forme de **courbes dynamique** les données du capteur inertiel 9-axes **WitMotion WT9011DCL**.
+Application native pour le bureau **GNOME** (développée avec **Python 3**, **GTK4**, **Libadwaita**, **Cairo**, **NumPy** et **Bleak**) permettant d'interfacer, d'afficher en temps réel sous forme de **courbes dynamiques 60 FPS** et d'analyser la **locomotion équine (Mode Coach)** à partir du capteur inertiel 9-axes **WitMotion WT9011DCL**.
 
 ---
 
@@ -27,6 +27,18 @@ Application native pour le bureau **GNOME** (développée avec **Python 3**, **G
 5. **⚙️ Étalonnage & Calibration** :
    - Envoi direct de commandes de calibration du gyroscope (Zéro gyro) au capteur via le menu d'action GNOME.
 
+6. **🐎 Mode Coach — Suivi Temps Réel de la Locomotion Équine** :
+   - **Fixation recommandée** : un seul WT9011DCL fixé à la sangle, au niveau du sternum, **port USB-C / repère `+X` orienté vers le poitrail (avant)**.
+   - **Sources interchangeables sans écrasement UI** : BLE direct PC (longe / courte portée), **relais matériel ESP32-C3/S3 en mode SoftAP** (pont unidirectionnel BLE → UDP `5555` avec redondance glissante pour couvrir une carrière 20×60 m), simulateur hors-ligne et relecture CSV.
+   - **Indicateurs en direct** : allure (`ARRET`, `PAS`, `TROT`, `GALOP`), sens de piste (`LIGNE DROITE`, `PISTE À GAUCHE`, `PISTE À DROITE`), pied de galop avec alerte `CONTRE-GALOP`, et dérive d'asymétrie au trot en ligne droite par rapport à la référence glissante du cheval (activée après **5 séances valides**, avec atténuation du biais du trot enlevé et détection de glissement de sangle).
+   - **Profils multi-chevaux locaux** : stockage SQLite dans `~/.local/share/wt9011dcl-gnome/equine.db` et archives CSV par cheval.
+
+### Configuration Linux NetworkManager pour le SoftAP ESP32
+Pour éviter que NetworkManager ne déconnecte le PC du réseau `WT9011-Relay` (sans accès Internet) :
+```bash
+nmcli connection modify "WT9011-Relay" ipv4.never-default yes
+```
+
 ---
 
 ## 📂 Architecture du Projet
@@ -37,7 +49,14 @@ Application native pour le bureau **GNOME** (développée avec **Python 3**, **G
 - [`src/simulator.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/simulator.py) : Générateur de signaux de test pour le mode démonstration hors-ligne.
 - [`src/recorder.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/recorder.py) : Gestionnaire d'enregistrement et exportateur de fichiers CSV.
 - [`src/ui/window.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/ui/window.py) : Fenêtre principale Libadwaita (HeaderBar, ViewSwitcher, Toast Overlay).
-- [`src/ui/curves_view.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/ui/curves_view.py) : Composant de rendu des courbes avec Matplotlib GTK4Agg.
+- [`src/telemetry_source.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/telemetry_source.py) : Interface commune `TelemetrySource` (BLE direct, ESP32 UDP, relecture CSV).
+- [`src/esp32_udp_source.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/esp32_udp_source.py) : Récepteur UDP port `5555` avec heartbeat unicast `WTHB`, `boot_id` et déduplication glissante.
+- [`src/csv_replay_source.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/csv_replay_source.py) : Relecture hors-ligne des fichiers CSV `DataRecorder`.
+- [`src/equine/`](file:///home/pierre/Projets/wt9011dcl-gnome/src/equine) : Moteur DSP équin NumPy pur (`models.py`, `dsp.py`, `engine.py`).
+- [`src/storage/horse_store.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/storage/horse_store.py) : Base SQLite multi-chevaux et référence glissante sur 5+ séances.
+- [`src/ui/coach_view.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/ui/coach_view.py) : Vue « Mode Coach » GTK4 à fort contraste (lecture 2 m).
+- [`src/ui/curves_view.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/ui/curves_view.py) : Composant de rendu des courbes 60 FPS en Cairo natif.
+- [`firmware/esp32_relay/`](file:///home/pierre/Projets/wt9011dcl-gnome/firmware/esp32_relay) : Firmware PlatformIO ESP32-S3/C3 (NimBLE → SoftAP UDP unidirectionnel).
 - [`src/ui/dashboard.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/ui/dashboard.py) : Cartes d'affichage des jauges numériques directes.
 - [`src/ui/orientation_view.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/ui/orientation_view.py) : Rendu 3D de l'orientation spatiale du boîtier.
 - [`src/ui/scanner_view.py`](file:///home/pierre/Projets/wt9011dcl-gnome/src/ui/scanner_view.py) : Vue du scanner Bluetooth et bascule du mode simulation.

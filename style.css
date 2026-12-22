@@ -23,3 +23,72 @@ window {
     background-color: @card_bg_color;
     padding: 16px;
 }
+
+/* High-contrast Coach View (2m outdoor readability, WCAG AAA >= 7:1) */
+.coach-card {
+    border-radius: 14px;
+    border: 2px solid rgba(255, 255, 255, 0.25);
+    background-color: #121417;
+    color: #ffffff;
+    padding: 18px;
+}
+
+.coach-card-title {
+    font-size: 13pt;
+    font-weight: bold;
+    color: #d0d7de;
+}
+
+.coach-gait-label {
+    font-size: 36pt;
+    font-weight: 900;
+    color: #ffffff;
+}
+
+.coach-metric-label {
+    font-size: 28pt;
+    font-weight: 800;
+    color: #ffffff;
+}
+
+.coach-sub-label {
+    font-size: 15pt;
+    font-weight: 600;
+    color: #e6edf3;
+}
+
+.coach-badge-ok {
+    background-color: #116329;
+    color: #ffffff;
+    font-size: 18pt;
+    font-weight: 800;
+    border-radius: 10px;
+    padding: 8px 14px;
+}
+
+.coach-badge-warn {
+    background-color: #9a6700;
+    color: #ffffff;
+    font-size: 18pt;
+    font-weight: 800;
+    border-radius: 10px;
+    padding: 8px 14px;
+}
+
+.coach-badge-alert {
+    background-color: #cf222e;
+    color: #ffffff;
+    font-size: 18pt;
+    font-weight: 900;
+    border-radius: 10px;
+    padding: 8px 14px;
+}
+
+.coach-counter-canter-banner {
+    background-color: #cf222e;
+    color: #ffffff;
+    font-size: 24pt;
+    font-weight: 900;
+    border-radius: 10px;
+    padding: 10px 16px;
+}

@@ -50,6 +50,11 @@ class SensorData:
     battery_v: float = 3.8
     battery_pct: int = 80
     rssi: int = -60
+    # Acquisition metadata (optional, not written to legacy CSV)
+    seq_num: Optional[int] = None
+    source_ts: Optional[float] = None
+    boot_id: Optional[int] = None
+    is_imu_frame: bool = True
 
     @property
     def norm_accel(self) -> float:
@@ -129,6 +134,10 @@ class WitMotionParser:
                 # Emit immutable copy
                 snapshot = copy.copy(self.current_data)
                 snapshot.timestamp = time.time()
+                snapshot.seq_num = None
+                snapshot.source_ts = None
+                snapshot.boot_id = None
+                snapshot.is_imu_frame = True
                 parsed_packets.append(snapshot)
                 self.parsed_count += 1
 
@@ -148,6 +157,10 @@ class WitMotionParser:
 
                 snapshot = copy.copy(self.current_data)
                 snapshot.timestamp = time.time()
+                snapshot.seq_num = None
+                snapshot.source_ts = None
+                snapshot.boot_id = None
+                snapshot.is_imu_frame = False
                 parsed_packets.append(snapshot)
                 self.parsed_count += 1
                 del self.buffer[:20]
@@ -164,6 +177,10 @@ class WitMotionParser:
                     self._parse_11byte_packet(flag, pkt[2:10])
                     snapshot = copy.copy(self.current_data)
                     snapshot.timestamp = time.time()
+                    snapshot.seq_num = None
+                    snapshot.source_ts = None
+                    snapshot.boot_id = None
+                    snapshot.is_imu_frame = flag in (0x51, 0x52)
                     parsed_packets.append(snapshot)
                     self.parsed_count += 1
                     del self.buffer[:11]

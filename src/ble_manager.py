@@ -6,10 +6,11 @@ Features Zero-Latency UI dispatching to eliminate GLib main loop queue congestio
 import asyncio
 import threading
 import time
-from typing import List, Dict, Optional, Callable
+from typing import Any, List, Dict, Optional, Callable
 from gi.repository import GLib
 
 from .logger import get_logger
+from .telemetry_source import TelemetrySource
 
 logger = get_logger("ble")
 
@@ -35,7 +36,7 @@ WRITE_UUIDS = [
 ]
 
 
-class BLEManager:
+class BLEManager(TelemetrySource):
     def __init__(self):
         self.parser = WitMotionParser()
         self.loop: Optional[asyncio.AbstractEventLoop] = None
@@ -49,6 +50,11 @@ class BLEManager:
         self.poll_timer_id: Optional[int] = None
         self.can_write_gatt = True
 
+        # Lossless subscribers (invoked synchronously on asyncio thread before UI decimation)
+        self._lossless_lock = threading.Lock()
+        self._lossless_callbacks: List[Callable[[SensorData], None]] = []
+        self._status_callbacks: List[Callable[[str, str], None]] = []
+
         # Zero-latency UI dispatcher state
         self.latest_sensor_data: Optional[SensorData] = None
         self.pending_ui_idle = False
@@ -58,6 +64,33 @@ class BLEManager:
         self.on_data_cb: Optional[Callable[[SensorData], None]] = None
 
         self.parser.register_callback(self._on_parsed_data)
+
+    def start(self) -> None:
+        """Starts the BLE asyncio loop if not already running."""
+        if not self.thread or not self.thread.is_alive():
+            self._start_event_loop()
+
+    def stop(self) -> None:
+        """Disconnects any active BLE device."""
+        self.disconnect()
+
+    def register_lossless_callback(self, cb: Callable[[SensorData], None]) -> None:
+        """Registers a callback invoked for every decoded frame before UI coalescing."""
+        with self._lossless_lock:
+            if cb not in self._lossless_callbacks:
+                self._lossless_callbacks.append(cb)
+
+    def unregister_lossless_callback(self, cb: Callable[[SensorData], None]) -> None:
+        """Removes a previously registered lossless callback."""
+        with self._lossless_lock:
+            if cb in self._lossless_callbacks:
+                self._lossless_callbacks.remove(cb)
+
+    def register_status_callback(self, cb: Callable[[str, str], None]) -> None:
+        """Registers an additional status callback."""
+        with self._lossless_lock:
+            if cb not in self._status_callbacks:
+                self._status_callbacks.append(cb)
 
     def add_callback(self, cb: Callable[[SensorData], None]):
         """Registers callback for real-time sensor data updates."""
@@ -89,9 +122,21 @@ class BLEManager:
         logger.info(f"Statut BLE -> [{status}]: {msg}")
         if self.on_status_change_cb:
             GLib.idle_add(self.on_status_change_cb, status, msg)
+        with self._lossless_lock:
+            extra_cbs = list(self._status_callbacks)
+        for cb in extra_cbs:
+            GLib.idle_add(cb, status, msg)
 
     def _on_parsed_data(self, data: SensorData):
         """Called instantaneously in real-time when a frame is parsed."""
+        with self._lossless_lock:
+            lossless_cbs = list(self._lossless_callbacks)
+        for cb in lossless_cbs:
+            try:
+                cb(data)
+            except Exception as err:
+                logger.error(f"Erreur callback sans perte BLE: {err}")
+
         self.latest_sensor_data = data
         if not self.pending_ui_idle and self.on_data_cb:
             self.pending_ui_idle = True
