@@ -71,3 +71,11 @@ Depuis le terminal :
 python3 /home/pierre/Projets/wt9011dcl-gnome/main.py
 ```
 L'application est également disponible directement dans le menu des applications de votre environnement GNOME sous le nom **WT9011DCL Moniteur Bluetooth**.
+
+---
+
+## 📚 Documentation Complète
+
+- **[Guide Utilisateur Exhaustif (`docs/USER_GUIDE.md`)](file:///home/pierre/Projets/wt9011dcl-gnome/docs/USER_GUIDE.md)** : montage du capteur sur le cheval, configuration BLE direct & relais ESP32 SoftAP, prise en main du Mode Coach, référence 5 séances, trot enlevé et dépannage.
+- **[Guide Développeur Avancé (`DEVELOPER_GUIDE.md`)](file:///home/pierre/Projets/wt9011dcl-gnome/DEVELOPER_GUIDE.md)** : architecture multi-threads, protocoles binaires WitMotion & UDP ESP32 (19 octets), mathématiques du pipeline DSP NumPy, schéma SQLite, firmware PlatformIO et tests.
+- **[Document de Conception (`docs/designs/equine-locomotion-monitoring.md`)](file:///home/pierre/Projets/wt9011dcl-gnome/docs/designs/equine-locomotion-monitoring.md)** : spécification complète, risques/mitigations et plan d'implémentation.

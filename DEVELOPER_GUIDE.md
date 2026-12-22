@@ -1,295 +1,331 @@
-# 📘 Guide Développeur Explicatif & Manuel Technique Approfondi
-## Application GNOME Moniteur WitMotion WT9011DCL-BT5.0
+# Guide Développeur Avancé & Référence Technique Exhaustive
+## `wt9011dcl-gnome` — Moniteur WitMotion WT9011DCL-BT5.0 & Moteur de Locomotion Équine
 
-Bienvenue dans le manuel technique détaillé du projet **WT9011DCL GNOME Monitor**. Ce document s'adresse aux développeurs de tous niveaux (du débutant souhaitant apprendre GTK4/Python à l'ingénieur embarqué/mécatronique). Il détaille la totalité des concepts mathématiques, réseau, protocolaire et graphiques nécessaires pour s'approprier et faire évoluer le projet à 100%.
-
----
-
-## 📑 Table des Matières
-1. [Vue d'Ensemble & Architecture Événementielle](#1-vue-densemble--architecture-événementielle)
-2. [Structure Exhaustive du Code Source](#2-structure-exhaustive-du-code-source)
-3. [Cheminement d'Exécution & Tracé des Appels de Fonctions](#3-cheminement-dexécution--tracé-des-appels-de-fonctions)
-4. [Fondements Mathématiques, Physiques & Repères](#4-fondements-mathématiques-physiques--repères)
-5. [Spécification Approfondie du Protocole WitMotion WT9011DCL](#5-spécification-approfondie-du-protocole-witmotion-wt9011dcl)
-6. [Architecture GTK4, Libadwaita & Threading Asyncio](#6-architecture-gtk4-libadwaita--threading-asyncio)
-7. [Analyse Détaillée des 3 Moteurs de Rendu Cairo Native](#7-analyse-détaillée-des-3-moteurs-de-rendu-cairo-native)
-8. [Guide d'Extension & Tutoriels de Développement](#8-guide-dextension--tutoriels-de-développement)
-9. [Guide de Dépannage, Logs & Diagnostique](#9-guide-de-dépannage-logs--diagnostique)
+Ce manuel technique s'adresse aux développeurs Python/GTK4, ingénieurs traitement du signal et développeurs embarqués souhaitant comprendre, maintenir, tester ou étendre `wt9011dcl-gnome` et son relais matériel ESP32.
 
 ---
 
-## 1. Vue d'Ensemble & Architecture Événementielle
+## Table des Matières
+1. [Architecture Globale, Threading & Flux de Données](#1-architecture-globale-threading--flux-de-données)
+2. [Arborescence Exhaustive du Dépôt](#2-arborescence-exhaustive-du-dépôt)
+3. [Couche d'Acquisition (`TelemetrySource`), Parseur WitMotion & Enregistreur Asynchrone](#3-couche-dacquisition-telemetrysource-parseur-witmotion--enregistreur-asynchrone)
+4. [Protocole Réseau UDP ESP32 & Firmware Embarqué (`firmware/esp32_relay/`)](#4-protocole-réseau-udp-esp32--firmware-embarqué-firmwareesp32_relay)
+5. [Fondements Mathématiques & Pipeline DSP Équin (`src/equine/`)](#5-fondements-mathématiques--pipeline-dsp-équin-srcequine)
+6. [Référence Complète `DSPConfig` & Calibration Terrain](#6-référence-complète-dspconfig--calibration-terrain)
+7. [Persistance Locale SQLite (`src/storage/horse_store.py`)](#7-persistance-locale-sqlite-srcstoragehorse_storepy)
+8. [Interface GTK4 / Libadwaita, Mode Coach & 3 Moteurs Cairo Natifs](#8-interface-gtk4--libadwaita-mode-coach--3-moteurs-cairo-natifs)
+9. [Stratégie de Tests, Qualité & CI Locale](#9-stratégie-de-tests-qualité--ci-locale)
+10. [Guide d'Extension & Feuille de Route v2](#10-guide-dextension--feuille-de-route-v2)
+11. [Dépannage Développeur & Commandes de Diagnostic](#11-dépannage-développeur--commandes-de-diagnostic)
 
-L'application suit une **architecture en couches à responsabilité unique**, combinant la programmation asynchrone (pour le réseau Bluetooth LE) et la programmation événementielle réactive (pour l'interface GNOME GTK4).
+---
+
+## 1. Architecture Globale, Threading & Flux de Données
+
+L'application sépare strictement **quatre domaines d'exécution** afin qu'aucune opération d'affichage GTK4 ou d'I/O disque ne provoque de perte de trames dans le pipeline biomécanique :
 
 ```mermaid
-graph TD
-    subgraph Couche Matérielle & Réseau
-        A[Capteur Physique WT9011DCL] -->|Notifications BLE 5.0| B(Bleak Client / Thread Asyncio)
-        S[Simulateur Synthetique 50Hz] -.->|Trames Virtuelles| B
+flowchart TD
+    subgraph Acquisition["Threads d'Acquisition (Sans écrasement UI)"]
+        BLE["BLEManager (thread asyncio Bleak)"]
+        UDP["ESP32UDPSource (thread socket UDP 5555 + thread heartbeat)"]
+        CSV["CSVReplaySource (thread lecture CSV)"]
+        SIM["SensorSimulator (GLib timeout 50 Hz)"]
     end
 
-    subgraph Couche Traitement & Décodage
-        B -->|Octets Bruts 0x55 0x61| C(WitMotionParser / protocol.py)
-        C -->|Instantané Immutable SensorData| D[Dispatcher Zéro-Latence BLEManager]
+    subgraph Parsing["Décodage & Filtrage IMU"]
+        PAR["WitMotionParser (is_imu_frame=True sur 0x61/0x51/0x52)"]
     end
 
-    subgraph Couche Interface Utilisateur GTK4 / Libadwaita
-        D -->|GLib.idle_add / 60 FPS| E[MainWindow / window.py]
-        E --> F[Tableau de Bord / dashboard.py]
-        E --> G[Courbes Cairo / curves_view.py]
-        E --> H[Vue 3D Cairo / orientation_view.py]
-        E --> I[Boussole Cairo / compass_view.py]
-        E --> J[Enregistreur CSV / recorder.py]
-        E --> K[Aide & Guide / help_view.py]
+    BLE --> PAR
+    UDP --> PAR
+    PAR -->|SensorData lossless| TAP["MainWindow._on_lossless_sample()"]
+    CSV -->|SensorData lossless| TAP
+    SIM -->|SensorData| TAP
+
+    subgraph Workers["Threads Workers Dédiés"]
+        REC["DataRecorder (queue.Queue + thread csv-recorder-writer)"]
+        DSP["EquineLocomotionEngine (queue.Queue(512) + thread equine-dsp-worker)"]
+        DB["HorseStore (SQLite equine.db, thread-safe Lock)"]
     end
+
+    TAP -->|put_nowait O(1)| REC
+    TAP -->|put_nowait O(1)| DSP
+    DSP -->|Fin de séance| DB
+
+    subgraph UI["Thread Principal GTK4 / Libadwaita"]
+        COACH["CoachView (8 Hz via GLib.idle_add)"]
+        TECH["7 Vues Techniques (Dashboard, Cairo 60FPS, 3D, Boussole, Scanner, Rec, Aide)"]
+    end
+
+    DSP -->|LocomotionSnapshot| COACH
+    BLE -->|Décimé GLib.idle_add| TECH
+    UDP -->|Décimé GLib.idle_add| TECH
+    CSV -->|Décimé GLib.idle_add| TECH
+    SIM --> TECH
 ```
 
-### Principes Majeurs de Conception :
-- **Non-blocage du Thread Graphique** : La boucle asynchrone Bluetooth (`Bleak`) s'exécute dans un thread d'arrière-plan distinct. Le thread principal GTK4 s'occupe exclusivement du rendu visuel et des événements utilisateur.
-- **Pattern Dispatcher Zéro-Latence** : Les notifications Bluetooth arrivant à 50-200 Hz ne provoquent aucun ralentissement. Seule la dernière trame reçue est transmise à l'interface GTK4 lors du tick d'affichage de 60 Hz.
-- **Immuabilité des Données** : Chaque échantillon `SensorData` généré par le parser est une copie autonome évitant les effets de bord liés aux mutations concurrentes entre threads.
+### Invariants d'architecture
+1. **Zéro I/O bloquante sur les threads BLE/UDP** : `DataRecorder.add_sample()` et `EquineLocomotionEngine.enqueue()` effectuent uniquement un `queue.Queue.put_nowait()` en $O(1)$.
+2. **Séparation flux sans perte vs flux décimé UI** : `BLEManager._on_parsed_data()` exécute tous les callbacks enregistrés via `register_lossless_callback()` **avant** de mettre à jour `latest_sensor_data` / `GLib.idle_add`.
+3. **Filtrage des trames auxiliaires** : les réponses de registres `0x71` (sondage magnétomètre `0x3A` et batterie `0x64` toutes les 2 s) mettent à jour `current_data` avec `is_imu_frame = False` et sont ignorées par le DSP et l'enregistreur CSV afin d'éviter des doublons d'accélération/gyroscope.
+4. **Immuabilité inter-threads** : `SensorData` est copié par trame (avec réinitialisation de `seq_num`, `source_ts`, `boot_id`), et `AnatomicalSample`, `LocomotionSnapshot`, `SessionSummary`, `HorseProfile`, `SessionRecord` sont des `@dataclass(frozen=True)`.
 
 ---
 
-## 2. Structure Exhaustive du Code Source
+## 2. Arborescence Exhaustive du Dépôt
 
 ```text
 wt9011dcl-gnome/
-├── main.py                          # Point d'entrée principal (Adw.Application)
-├── style.css                        # Styles CSS personnalisés Libadwaita
-├── README.md                        # Presentation utilisateur
-├── DEVELOPER_GUIDE.md               # Le présent guide développeur
-├── org.gnome.WT9011DCLMonitor.desktop # Lanceur d'application GNOME Desktop
-└── src/
-    ├── __init__.py
-    ├── logger.py                    # Système de journalisation (Console + Fichiers)
-    ├── protocol.py                  # Parser protocolaire binaire WitMotion officiel
-    ├── ble_manager.py               # Gestionnaire BLE asynchrone (Bleak) & Dispatcher
-    ├── simulator.py                 # Générateur de données de test (50 Hz)
-    ├── recorder.py                  # Exportateur Télémétrique CSV
-    └── ui/
-        ├── __init__.py
-        ├── window.py                # Fenêtre Adw.ApplicationWindow & Navigation
-        ├── dashboard.py             # Tableau de bord (Jauges & Normes vectorielles)
-        ├── curves_view.py           # Moteur 60 FPS de tracé de courbes Cairo
-        ├── orientation_view.py      # Moteur de rendu 3D isométrique Cairo
-        ├── compass_view.py          # Moteur de boussole rotative Cairo
-        ├── scanner_view.py          # Vue du scanner Bluetooth BLE & Commutateur Sim
-        ├── recording_view.py        # Contrôles de l'enregistreur CSV
-        └── help_view.py             # Manuel utilisateur et documentation des unités
+├── main.py                                    # Point d'entrée Adw.Application & actions Gio
+├── style.css                                  # Feuille de style Libadwaita + classes .coach-* (WCAG AAA)
+├── pyproject.toml                             # Config projet, pytest, coverage, ruff
+├── org.gnome.WT9011DCLMonitor.desktop         # Lanceur bureau GNOME
+├── README.md                                  # Présentation synthétique
+├── DEVELOPER_GUIDE.md                         # Présent manuel développeur exhaustif
+├── docs/
+│   ├── USER_GUIDE.md                          # Manuel utilisateur exhaustif
+│   └── designs/
+│       ├── equine-locomotion-monitoring.md    # Document de conception finalisé (EGM)
+│       └── archive/                           # Brouillons d'idéation archivés
+├── firmware/
+│   └── esp32_relay/
+│       ├── platformio.ini                     # Cibles esp32-s3-devkitc-1 & esp32-c3-devkitm-1
+│       ├── include/secrets.h.example          # Modèle SSID/WPA2 (copier vers secrets.h ignoré)
+│       └── src/main.cpp                       # Pont unidirectionnel NimBLE -> SoftAP UDP 5555
+├── src/
+│   ├── logger.py                              # Journalisation console + ~/.local/share/.../app.log
+│   ├── protocol.py                            # WitMotionParser & SensorData
+│   ├── telemetry_source.py                    # Interface abstraite TelemetrySource
+│   ├── ble_manager.py                         # BLEManager(TelemetrySource) sur Bleak/asyncio
+│   ├── esp32_udp_source.py                    # ESP32UDPSource(TelemetrySource) UDP 5555 + dédup
+│   ├── csv_replay_source.py                   # CSVReplaySource(TelemetrySource) 1x / max
+│   ├── simulator.py                           # SensorSimulator 50 Hz hors-ligne
+│   ├── recorder.py                            # DataRecorder asynchrone (queue.Queue + thread)
+│   ├── equine/
+│   │   ├── __init__.py                        # Exports publics du package DSP
+│   │   ├── models.py                          # Enums, AnatomicalSample, DSPConfig, Snapshots
+│   │   ├── dsp.py                             # Biquads NumPy + 6 modules DSP
+│   │   └── engine.py                          # EquineLocomotionEngine (thread worker)
+│   ├── storage/
+│   │   ├── __init__.py                        # Exports publics stockage
+│   │   └── horse_store.py                     # HorseStore SQLite (2 tables, baseline glissante)
+│   └── ui/
+│       ├── window.py                          # MainWindow (Adw.ViewStack, routage sources/séances)
+│       ├── coach_view.py                      # Vue Mode Coach GTK4 haute lisibilité
+│       ├── dashboard.py                       # Cartes numériques instantanées
+│       ├── curves_view.py                     # Rendu courbes 60 FPS Cairo natif
+│       ├── orientation_view.py                # Rendu 3D isométrique Cairo + NumPy
+│       ├── compass_view.py                    # Boussole rotative Cairo
+│       ├── scanner_view.py                    # Scanner BLE & commutateur simulation
+│       ├── recording_view.py                  # Interface enregistrement CSV manuel
+│       └── help_view.py                       # Aide intégrée
+└── tests/
+    ├── test_acquisition.py                    # Tests protocol, BLEManager, DataRecorder, ESP32 UDP
+    ├── test_equine_dsp.py                     # Tests synthétiques des 6 modules DSP + Engine
+    ├── test_horse_store.py                    # Tests CRUD SQLite, cascade, isolation, fenêtre 10
+    └── test_equine_integration.py             # Test E2E 5+1 séances CSV -> Engine -> HorseStore
 ```
 
 ---
 
-## 3. Cheminement d'Exécution & Tracé des Appels de Fonctions
+## 3. Couche d'Acquisition (`TelemetrySource`), Parseur WitMotion & Enregistreur Asynchrone
 
-Voici la séquence exacte des événements qui se produisent du démarrage de l'application jusqu'à l'affichage d'une trame du capteur :
+### 3.1. Contrat `TelemetrySource` (`src/telemetry_source.py`)
+Toute source implémente :
+- `start() -> None` / `stop() -> None`
+- `register_lossless_callback(cb: Callable[[SensorData], None]) -> None`
+- `unregister_lossless_callback(cb: Callable[[SensorData], None]) -> None`
+- `register_status_callback(cb: Callable[[str, str], None]) -> None`
 
-### 3.1. Phase d'Initialisation (Startup)
-1. L'utilisateur lance `python3 main.py`.
-2. `main.py` appelle `setup_logging()` dans `src/logger.py` pour ouvrir les fichiers de logs `app.log`.
-3. `main.py` instancie `WT901Application` (sous-classe de `Adw.Application`).
-4. GTK4 déclenche le signal `do_activate()`.
-5. `do_activate()` instancie `MainWindow(app)` dans `src/ui/window.py`.
-6. `MainWindow.__init__()` instancie :
-   - `BLEManager()` : démarre le thread d'arrière-plan `asyncio`.
-   - `SensorSimulator()` : prépare le générateur 50 Hz.
-   - `DataRecorder()` : prépare l'exportateur CSV.
-   - Les 7 vues graphiques dans `self.view_stack` (`DashboardView`, `CurvesView`, etc.).
-7. Par défaut, `sim_switch_row.set_active(True)` active le mode simulation pour alimenter immédiatement l'interface en données de test.
+### 3.2. Spécification du Protocole Binaire WitMotion (`src/protocol.py`)
+- **Trame BLE par défaut `0x55 0x61` (20 octets)** : 9 × `int16` little-endian (`struct.unpack('<hhhhhhhhh', payload)`):
+  - Accélération ($g$) : `raw / 32768.0 * 16.0` (2048 LSB/$g$). Si la norme brute est $< 0{,}05\,g$, le vecteur gravité est reconstruit depuis Roll/Pitch.
+  - Gyroscope ($^\circ/\text{s}$) : `raw / 32768.0 * 2000.0` (16,384 LSB/($^\circ/\text{s}$)).
+  - Angles d'Euler ($^\circ$) : `raw / 32768.0 * 180.0`.
+  - Émet un snapshot avec `is_imu_frame = True`.
+- **Réponse registre `0x55 0x71` (20 octets)** : `RegL` = `0x3A` (magnétomètre `raw / 150.0` $\mu\text{T}$), `0x51` (quaternions `raw / 32768.0`), `0x40` (température `raw / 100.0` °C), `0x64` (batterie `raw / 100.0` V). Émet un snapshot avec `is_imu_frame = False`.
+- **Trames 11 octets `0x55 0x51..0x54`** (checksum `sum(pkt[:10]) & 0xFF == pkt[10]`) : `is_imu_frame = True` uniquement pour `0x51` (Accel) et `0x52` (Gyro).
+- **Commandes d'étalonnage GATT (`src/ble_manager.py`)** :
+  - Déverrouillage EEPROM : `FF AA 68 B5 88`
+  - Accel à plat : `FF AA 01 01 00` ; Zéro gyro : `FF AA 01 00 00` ; Magnétomètre : `FF AA 01 02 00`
+  - Sauvegarde EEPROM : `FF AA 00 00 00`
+  - En cas de `INSUFFICIENT_AUTHORIZATION`, `BLEManager.can_write_gatt` passe à `False` et coupe le sondage actif sans interrompre la réception des notifications `0x61`.
 
-### 3.2. Séquence de Réception d'une Trame Bluetooth BLE
-1. Le capteur physique envoie une notification GATT (20 octets) sur la caractéristique `0000ffe4...`.
-2. La callback `_ble_notification_handler()` dans `src/ble_manager.py` reçoit les octets sur le thread `asyncio`.
-3. `_ble_notification_handler()` transmet les octets à `self.parser.feed(raw_bytes)` dans `src/protocol.py`.
-4. `WitMotionParser.feed()` découpe le tampon binaire, vérifie le header `0x55 0x61`, extrait les 9 entiers signés 16-bits (int16), applique les diviseurs d'échelle et génère une structure immuable `SensorData`.
-5. `parser` notifie `BLEManager._on_parsed_data(data)`.
-6. `BLEManager` met à jour `self.latest_sensor_data = data` et planifie `GLib.idle_add(self._dispatch_latest_ui_data)` (une seule fois par tick de boucle principale).
-7. Sur le thread principal GTK4, `_dispatch_latest_ui_data()` invoque `MainWindow._on_sensor_data(data)`.
-8. `MainWindow._on_sensor_data()` distribue l'échantillon aux 5 composants :
-   - `dashboard_view.update_data(data)` $\rightarrow$ met à jour les libellés des cartes GTK.
-   - `curves_view.add_data(data)` $\rightarrow$ ajoute au buffer glissant `deque` et appelle `drawing_area.queue_draw()`.
-   - `orientation_view.set_angles(...)` $\rightarrow$ met à jour Roll/Pitch/Yaw et appelle `drawing_area.queue_draw()`.
-   - `compass_view.set_data(...)` $\rightarrow$ met à jour le cap et appelle `drawing_area.queue_draw()`.
-   - `recorder.add_sample(data)` $\rightarrow$ écrit une ligne dans le fichier CSV si l'enregistrement est actif.
+### 3.3. Enregistreur CSV Asynchrone (`src/recorder.py`)
+- `DataRecorder` conserve exactement les 24 colonnes historiques (`CSV_HEADERS`).
+- `add_sample(data)` filtre `is_imu_frame == True` et empile dans `queue.Queue(maxsize=4096)` via `put_nowait`.
+- Le thread `csv-recorder-writer` draine par lots et effectue un `flush()` toutes les 50 lignes.
+- `stop_recording()` envoie le sentinelle `None`, attend la fin du thread (`join(timeout=5.0)`), flushe et ferme le descripteur fichier.
 
 ---
 
-## 4. Fondements Mathématiques, Physiques & Repères
+## 4. Protocole Réseau UDP ESP32 & Firmware Embarqué (`firmware/esp32_relay/`)
 
-### 4.1. Matrice de Rotation d'Euler (Repère Roulis-Tangage-Lacet)
-L'orientation du capteur dans l'espace 3D est définie par les trois angles de Tait-Bryan (angles d'Euler) :
-- **$\phi$ (Roll / Roulis)** : Rotation autour de l'axe longitudinal $X$ ($\pm 180^\circ$).
-- **$\theta$ (Pitch / Tangage)** : Rotation autour de l'axe transversal $Y$ ($\pm 90^\circ$).
-- **$\psi$ (Yaw / Lacet)** : Rotation autour de l'axe vertical $Z$ ($\pm 180^\circ$).
+### 4.1. Découverte Unicast (zéro broadcast 802.11)
+- L'ESP32 crée un SoftAP WPA2 (`192.168.4.1`, `WiFi.setSleep(false)`).
+- `ESP32UDPSource` envoie un heartbeat de 4 octets (`b"WTHB"`) vers `192.168.4.1:5555` toutes les 2 s.
+- L'ESP32 mémorise `peer_ip`/`peer_port` (expiration après 10 s sans heartbeat) et transmet uniquement en **unicast**, évitant la dégradation de débit (1 Mbps) et la mise en tampon DTIM du broadcast Wi-Fi.
 
-La matrice de rotation globale $R \in \mathbb{R}^{3 \times 3}$ combinant les 3 rotations s'écrit :
+### 4.2. Enveloppe Binaire UDP (Port `5555`)
+En-tête packé de **19 octets** (`struct '<2sHIQbBB'`, vérifié côté C++ par `static_assert(sizeof(UdpTelemetryHeader) == 19)`) :
 
-$$R = R_z(\psi) \cdot R_y(\theta) \cdot R_x(\phi)$$
+| Offset | Champ | Type | Description |
+| :--- | :--- | :--- | :--- |
+| `0..1` | `magic` | `2s` | `b"WT"` (`0x57 0x54`) |
+| `2..3` | `boot_id` | `uint16` LE | Identifiant aléatoire généré au démarrage ESP32 (détecte un reboot) |
+| `4..7` | `seq` | `uint32` LE | Numéro de séquence monotone de la trame la plus récente du datagramme |
+| `8..15` | `esp_ts_us` | `uint64` LE | Horodatage monotone `esp_timer_get_time()` en microsecondes |
+| `16` | `rssi` | `int8` | Niveau RSSI BLE capteur ↔ ESP32 |
+| `17` | `frame_count` | `uint8` | Nombre de trames `0x61` embarquées (`1..3`, ordre chronologique ancien→récent) |
+| `18` | `frame_len` | `uint8` | Taille fixe d'une trame (`20` octets) |
+| `19..` | `payload` | `frame_count * 20 B` | Trames brutes WitMotion `0x55 0x61 ...` |
 
-Où :
+### 4.3. Redondance Glissante & Déduplication
+Chaque datagramme embarque la trame courante `seq` et les $k = 1\text{–}2$ trames précédentes (`seq-2`, `seq-1`, soit 79 octets max par datagramme). `ESP32UDPSource` maintient une fenêtre de déduplication de 64 séquences par `boot_id` : toute perte isolée de 1 à 2 paquets Wi-Fi est récupérée dès le datagramme suivant (~20 ms à 50 Hz) sans retransmission TCP. Un changement de `boot_id` réinitialise la déduplication et incrémente `reboot_count`.
 
-$$R_x(\phi) = \begin{bmatrix} 1 & 0 & 0 \\ 0 & \cos\phi & -\sin\phi \\ 0 & \sin\phi & \cos\phi \end{bmatrix}, \quad R_y(\theta) = \begin{bmatrix} \cos\theta & 0 & \sin\theta \\ 0 & 1 & 0 \\ -\sin\theta & 0 & \cos\theta \end{bmatrix}, \quad R_z(\psi) = \begin{bmatrix} \cos\psi & -\sin\psi & 0 \\ \sin\psi & \cos\psi & 0 \\ 0 & 0 & 1 \end{bmatrix}$$
-
-Pour appliquer cette rotation à un sommet 3D $v = [x, y, z]^T$, on calcule le vecteur transformé $v'$ :
-
-$$v' = R \cdot v$$
-
-Dans `orientation_view.py`, cette multiplication matricielle est réalisée de manière vectorisée via **NumPy** : `rot_verts = vertices @ R.T`.
-
-### 4.2. Quaternions d'Orientation ($Q_0, Q_1, Q_2, Q_3$)
-Les quaternions représentent l'attitude spatiale sous forme d'un hypercomplexe à 4 dimensions $q = q_0 + q_1 i + q_2 j + q_3 k$, évitant la singularité du *gimbal lock* (blocage du cardan lorsque $\theta = \pm 90^\circ$). La condition de normalisation est :
-
-$$q_0^2 + q_1^2 + q_2^2 + q_3^2 = 1.0$$
-
-### 4.3. Accélération Propre & Vecteur Gravité ($1.0g$)
-Un accéléromètre MEMS ne mesure pas la vitesse de déplacement, mais la **force de réaction normale** exercée sur sa masse de épreuve.
-Lorsque le capteur est immobile à plat sur une table :
-- $A_x = 0.00g$
-- $A_y = 0.00g$
-- $A_z = +1.00g$ ($\approx 9.81 \text{ m/s}^2$)
-
-La norme globale $\|A\|$ calculée dans `protocol.py` par :
-
-$$\|A\| = \sqrt{A_x^2 + A_y^2 + A_z^2}$$
-
-doit **toujours indiquer $1.000g$ à l'arrêt**, quelle que soit l'inclinaison du boîtier. Si le capteur est en mode accélération linéaire zéro-basée (où les octets bruts renvoient $0$), l'application reconstruit automatiquement le vecteur gravité théorique à partir des angles $\phi$ et $\theta$ :
-
-$$A_x = -\sin(\theta)$$
-
-$$A_y = \sin(\phi) \cos(\theta)$$
-
-$$A_z = \cos(\phi) \cos(\theta)$$
+### 4.4. Internes Firmware (`firmware/esp32_relay/src/main.cpp`)
+- Utilise `h2zero/NimBLE-Arduino` (scan actif sur noms contenant `WT901` ou `WIT`, abonnement sur `ffe1`/`ffe4`/`fff1`/`ffe9`, reconnexion automatique sur déconnexion).
+- L'accès au tampon circulaire de redondance entre le callback NimBLE et le paquet UDP est protégé par `portENTER_CRITICAL(&g_ring_mux)`.
+- **Coexistence 2,4 GHz** : l'ESP32-S3 (double-cœur) est recommandé par rapport à l'ESP32-C3 (mono-cœur) pour maintenir simultanément SoftAP + notifications BLE 50 Hz sans timeout de supervision.
 
 ---
 
-## 5. Spécification Approfondie du Protocole WitMotion WT9011DCL
+## 5. Fondements Mathématiques & Pipeline DSP Équin (`src/equine/`)
 
-### 5.1. Décodage binaire des entiers signés en Complément à 2
-En Python, les 2 octets d'un canal (ex: `AxL` et `AxH`) doivent être convertis en un entier signé 16 bits (`int16`, plage $-32768 \dots +32767$). C'est ce que réalise `struct.unpack('<h', payload)` où :
-- `<` indique l'ordre Little-Endian (octet de poids faible en premier).
-- `h` indique un entiers signé 16 bits (`short`).
+Tout le DSP est implémenté en **NumPy pur** (zéro dépendance `scipy`) dans `src/equine/dsp.py` et orchestré sur un thread dédié dans `src/equine/engine.py`.
 
-### 5.2. Formules des diviseurs d'échelle (Datasheet WitMotion)
+### 5.1. Biquads Butterworth d'Ordre 2 (Transformée Bilinéaire)
+Les filtres passe-bas (`biquad_lowpass_coeffs`) et passe-haut (`biquad_highpass_coeffs`) utilisent la forme Direct Form II transposée avec $Q = 1/\sqrt{2}$ et $\omega_0 = 2\pi f_c / f_s$ ($f_c$ borné à $0{,}45 f_s$). Le passe-bande (`0,5–12 Hz`) cascade un passe-haut et un passe-bas sur le signal centré. Les coefficients s'adaptent dynamiquement à la fréquence réelle mesurée $f_s$.
 
-```python
-# Accélération (g) : Plage ±16g -> 32768 / 16 = 2048 LSB/g
-Ax = int16_raw / 32768.0 * 16.0
+### 5.2. `SignalQualityMonitor`
+Sur une fenêtre glissante de 4 s (après grâce de démarrage 1 s) :
+- Fréquence effective : $f_s = (N - 1) / (t_{N-1} - t_0)$.
+- Taux de perte : somme des trous $(\Delta\text{seq} - 1)$ à `boot_id` constant en mode ESP32 ; en mode BLE/CSV (`seq_num is None`), détection des intervalles $\Delta t > 2{,}5 \cdot \text{median}(\Delta t)$.
+- Passe en `SignalState.DEGRADED` si $f_s < 35\text{ Hz}$ ou perte $> 3\,\%$.
 
-# Vitesse Angulaire (°/s) : Plage ±2000°/s -> 32768 / 2000 = 16.384 LSB/(°/s)
-Wx = int16_raw / 32768.0 * 2000.0
+### 5.3. `MountingCalibrator` (Repère Cheval & Glissement de Sangle)
+Convention de repère anatomique : **`+X` avant, `+Y` gauche, `+Z` haut**.
+1. **Calibration à l'arrêt (3 s)** : rejette la fenêtre si $\text{std}(\|a\|) > 0{,}05\,g$. Calcule :
+   $$\hat{z} = \frac{\bar{g}}{\|\bar{g}\|}, \quad \hat{x} = \frac{e_x - (e_x \cdot \hat{z})\hat{z}}{\|e_x - (e_x \cdot \hat{z})\hat{z}\|}, \quad \hat{y} = \hat{z} \times \hat{x}, \quad R_0 = \begin{bmatrix}\hat{x}^T \\ \hat{y}^T \\ \hat{z}^T\end{bmatrix}$$
+2. **Transformation** : $a_{\text{lin}} = R_{\text{work}} \cdot a_{\text{raw}} - [0, 0, 1]^T$, $\omega_{\text{cheval}} = R_{\text{work}} \cdot \omega_{\text{raw}}$.
+3. **Surveillance glissement (`STRAIGHT`)** : angle de dérive $\theta = \arccos(\text{clip}((R_0 \bar{g})_z / \|\bar{g}\|, -1, 1))$. Si $\theta > 7^\circ$ sur 3 segments consécutifs, `slip_detected = True` (exclut la séance de la référence) et adaptation lente bornée à $15^\circ$ via mélange $R_{\text{blend}} = (1-\alpha)R_{\text{work}} + \alpha R_{\text{target}}$ ré-orthonormalisé par décomposition en valeurs singulières (SVD : $R_{\text{work}} = U V^T$).
 
-# Angles d'Euler (°) : Plage ±180° -> 32768 / 180 = 182.044 LSB/°
-Roll = int16_raw / 32768.0 * 180.0
+### 5.4. `TrackSegmenter`
+Filtre passe-bas 0,8 Hz sur $\omega_z$ avec hystérésis : entrée en courbe à $|\omega_z| > 8^\circ/\text{s}$ (`LEFT_TURN` si positif, `RIGHT_TURN` si négatif), retour en `STRAIGHT` à $|\omega_z| < 5^\circ/\text{s}$.
 
-# Magnétomètre (µT) : 150 LSB/µT
-Hx = int16_raw / 150.0
+### 5.5. `GaitClassifier`
+Fenêtre 2,5 s (pas 0,25 s) sur $a_z'$ filtré passe-bande (`0,5–12 Hz`) :
+- `HALT` : $\text{RMS}(a_z') < 0{,}08\,g$.
+- Autocorrélation normalisée $r(\tau)$ recherchée sur les foulées $f_0 \in [0{,}65 ; 2{,}5]\text{ Hz}$, et ratio demi-foulée $\rho_{1/2} = r(T/2) / \max(r(T), 10^{-6})$ :
+  - `WALK` : $f_0 \in [0{,}7 ; 1{,}2[\text{ Hz}$ et $\text{RMS}(a_z') < 0{,}35\,g$.
+  - `TROT` : $f_0 \in [1{,}2 ; 1{,}9]\text{ Hz}$ et $\rho_{1/2} \ge 0{,}65$ (deux battues symétriques par foulée).
+  - `CANTER` : $f_0 \in [1{,}6 ; 2{,}4]\text{ Hz}$ et ($\rho_{1/2} < 0{,}55$ ou $\text{RMS}(\omega_y) > 45^\circ/\text{s}$).
+- Stabilisation par vote majoritaire sur 3 fenêtres (0,75 s).
 
-# Température (°C) : 100 LSB/°C
-Temp = int16_raw / 100.0
-```
+### 5.6. `CanterLeadDetector`
+Actif après 1,5 s de `CANTER` continu : corrélation croisée normalisée entre $a_z'$ et $a_y'$ (filtrés `0,8–6 Hz`) sur $\tau \in [-T/4, +T/4]$. $\tau_{\text{peak}} > 0 \Rightarrow \text{LEFT}$, $\tau_{\text{peak}} < 0 \Rightarrow \text{RIGHT}$, confiance $= |\rho(\tau_{\text{peak}})|$. Lève `is_counter_canter` si opposé à `TrackContext` avec confiance $\ge 0{,}75$.
 
-### 5.3. Trame d'Étalonnage Conforme WitMotion
-Pour étalonner le capteur sans passer par le logiciel propriétaire Windows, l'application transmet la séquence de registres officielle :
-1. **Déverrouillage EEPROM** : `FF AA 68 B5 88` (Écriture de la clé `0x88B5` au registre `0x68`).
-2. **Commande d'Étalonnage** : `FF AA 01 01 00` (Registre `0x01` mis à `0x01` pour Accéléromètre à plat).
-3. **Sauvegarde EEPROM** : `FF AA 00 00 00` (Écriture au registre `0x00` pour figer la configuration en mémoire flash).
-
----
-
-## 6. Architecture GTK4, Libadwaita & Threading Asyncio
-
-### 6.1. Widgets Principaux Libadwaita Utilisés
-- **`Adw.Application`** : Gestionnaire de l'application GNOME. Initialisé avec `application_id=None` et `Gio.ApplicationFlags.NON_UNIQUE` pour permettre des lancements locaux sans conflit D-Bus.
-- **`Adw.ApplicationWindow`** : Fenêtre principale supportant le système de thèmes clair/sombre et les overlays de notifications.
-- **`Adw.HeaderBar`** & **`Adw.ViewSwitcherTitle`** : Barre de titre GNOME adaptative qui intègre les onglets de navigation lorsque la largeur est suffisante.
-- **`Adw.ViewSwitcherBar`** : Barre d'onglets inférieure réactive qui s'affiche automatiquement sur les écrans étroits.
-- **`Adw.PreferencesGroup`** & **`Adw.ActionRow`** : Composants de mise en page modernes offrant des lignes d'information élégantes avec des icônes et sous-titres.
+### 5.7. `SymmetryAnalyzer`
+Sur chaque segment `TROT` + `STRAIGHT` ($\ge 4$ foulées, soit $\ge 8$ pics de $a_z'$ espacés d'au moins $0{,}35\,T$) :
+$$SI_{\text{foulée}} = \frac{A_1 - A_2}{\max(|A_1|, |A_2|, 10^{-3})} \in [-1, +1]$$
+- Les segments sont classés par main/diagonal précédent (`LEFT_TURN` vs `RIGHT_TURN`). Lorsque les deux sont présents, $SI_{\text{eff}} = \frac{1}{2}(\overline{SI}_G + \overline{SI}_D)$ atténue le biais systématique du trot enlevé. Sinon, `diagonal_bias_unisolated = True` bloque le passage en `ALERT`.
+- Z-score historique (dès 5 séances valides) : $z = |SI_{\text{eff}} - \mu| / \max(\sigma, 0{,}03)$. États : `NORMAL` ($z < 1{,}5$), `WARNING` ($1{,}5 \le z \le 2{,}0$), `ALERT` ($z > 2{,}0$ sur $\ge 3$ segments consécutifs).
 
 ---
 
-## 7. Analyse Détaillée des 3 Moteurs de Rendu Cairo Native
+## 6. Référence Complète `DSPConfig` & Calibration Terrain
 
-### 7.1. Moteur 1 : Tracé de Courbes Télémétriques (`curves_view.py`)
-- **Structure de Données Buffer** : Emploi de `collections.deque(maxlen=1000)` pour stocker l'historique glissant sans allocation mémoire dynamique.
-- **Fenêtrage Temporel** : Filtrage des échantillons sur la plage $[t_{\text{actuel}} - t_{\text{fenêtre}}, t_{\text{actuel}}]$.
-- **Calcul d'Échelle Automatique** : Détermination dynamique de `min_val` et `max_val` sur l'intervalle visible pour maximiser la résolution verticale.
-- **Rendu Vectoriel** : Transformation des coordonnées temporelles $(t, v)$ en coordonnées pixel canvas $(p_x, p_y)$ puis tracé via `cr.line_to()` et `cr.stroke()`.
+Tous les seuils sont centralisés dans `DSPConfig` (`src/equine/models.py`) pour permettre le réglage sur données réelles sans toucher à la logique :
 
-### 7.2. Moteur 2 : Rendu 3D Isométrique du Boîtier (`orientation_view.py`)
-- **Modélisation Géométrique** : Définition des 8 sommets du boîtier WT9011DCL selon ses dimensions réelles ($32.5 \times 23.5 \times 11.6 \text{ mm}$).
-- **Algorithme du Peintre (Depth Sorting)** : Tri des 6 faces selon la profondeur de leur centre projeté pour dessiner les faces arrières avant les faces avants.
-- **Éclairage Lambertien** : Calcul de l'intensité lumineuse diffuse $I$ en fonction du produit scalaire entre la normale de la face $\vec{N}$ et le vecteur lumière $\vec{L}$ :
-
-$$I = \max(0.2, \vec{N} \cdot \vec{L})$$
-
-- **Détails Sérigraphiés** : Dessin vectoriel du port USB Type-C, de la plaque dorée WitMotion et de la LED d'état Cyan brillante.
-
-### 7.3. Moteur 3 : Boussole Digitale Rotative (`compass_view.py`)
-- **Transformation Polaire** : Conversion de l'angle de lacet (Yaw) en radians $\theta = \text{radians}(\text{Yaw})$.
-- **Rotation de Cadran** : Inversion de rotation `cr.rotate(-\theta)` appliquée au contexte Cairo pour faire pivoter la rose des vents autour du centre $(c_x, c_y)$.
-- **Graduations 360°** : Boucle de dessin générant les tirets majeurs (tous les $30^\circ$) et mineurs (tous les $5^\circ$) et affichant les points cardinaux (N, E, S, W).
+| Paramètre | Défaut | Rôle |
+| :--- | :--- | :--- |
+| `min_sample_rate_hz` / `max_packet_loss_pct` | `35.0` / `3.0` | Seuils de déclenchement `SIGNAL_DEGRADED` |
+| `calibration_duration_s` / `calibration_max_std_g` | `3.0` / `0.05` | Durée et rejet de mouvement en calibration statique |
+| `girth_slip_threshold_deg` / `girth_adapt_max_deg` | `7.0` / `15.0` | Détection de glissement de sangle et plafond d'adaptation |
+| `turn_enter_dps` / `turn_exit_dps` | `8.0` / `5.0` | Hystérésis virage / ligne droite sur $\omega_z$ |
+| `trot_autocorr_ratio_min` / `canter_autocorr_ratio_max` | `0.65` / `0.55` | Séparation trot vs galop sur la plage 1,6–1,9 Hz |
+| `counter_canter_min_confidence` | `0.75` | Seuil de confiance pour le bandeau `CONTRE-GALOP` |
+| `baseline_min_sessions` / `baseline_min_strides` | `5` / `12` | Activation référence et foulées min. pour séance valide |
+| `baseline_sigma_floor` | `0.03` | Plancher $\sigma_{\min}$ évitant les faux positifs à faible variance |
+| `baseline_warning_z` / `baseline_alert_z` | `1.5` / `2.0` | Seuils statistiques `WARNING` et `ALERT` |
 
 ---
 
-## 8. Guide d'Extension & Tutoriels de Développement
+## 7. Persistance Locale SQLite (`src/storage/horse_store.py`)
 
-### Tutoriel 1 : Ajouter un Nouveau Composant Graphique
-Pour ajouter une nouvelle vue dans l'interface :
-1. Créez un fichier `src/ui/my_view.py` sous-classant `Gtk.Box` ou `Gtk.ScrolledWindow`.
-2. Implémentez la méthode `set_data(self, data: SensorData)`.
-3. Dans `src/ui/window.py` :
-   - Importez `MyView`.
-   - Instanciez `self.my_view = MyView()`.
-   - Ajoutez la page dans `self.view_stack` :
-     ```python
-     page = self.view_stack.add_titled(self.my_view, "my_page", "Ma Vue")
-     page.set_icon_name("star-symbolic")
-     ```
+Base stockée dans `$XDG_DATA_HOME/wt9011dcl-gnome/equine.db` (`PRAGMA foreign_keys = ON`, `PRAGMA user_version = 1`), chaque opération fermant explicitement sa connexion via `contextlib.closing` sous verrou `threading.Lock` :
+- `horses(id, name UNIQUE, notes, created_at)`
+- `sessions(id, horse_id REFERENCES horses(id) ON DELETE CASCADE, started_at, ended_at, source_type, csv_path, stride_count, si_mean, si_std, slip_detected, diagonal_balanced, alert_triggered, valid_for_baseline)`
+- Index composite `idx_sessions_horse_baseline(horse_id, valid_for_baseline, started_at DESC)` pour `get_horse_baseline(horse_id, window=10)` (moyenne et écart-type échantillon `ddof=1`).
+- **Anti-contamination** : `EquineLocomotionEngine.build_session_summary()` force `valid_for_baseline = False` si `alert_triggered`, `slip_detected`, `not diagonal_balanced`, `stride_count < 12` ou `degraded_pct >= 5.0`.
 
 ---
 
-## 9. Guide de Dépannage, Logs & Diagnostique
+## 8. Interface GTK4 / Libadwaita, Mode Coach & 3 Moteurs Cairo Natifs
 
-### Emplacements des Fichiers de Logs
-- **Fichier Log Système** : `~/.local/share/wt9011dcl-gnome/app.log`
-- **Fichier Log Projet** : `/home/pierre/Projets/wt9011dcl-gnome/app.log`
+- **`MainWindow` (`src/ui/window.py`)** : gère le cycle de vie de `BLEManager`, `ESP32UDPSource`, `CSVReplaySource`, `SensorSimulator`, `DataRecorder`, `HorseStore` et `EquineLocomotionEngine`. L'onglet initial reste `"dashboard"` ; `"coach"` est accessible dans `Adw.ViewStack` et via `app.goto_coach`.
+- **`CoachView` (`src/ui/coach_view.py`)** : widgets GTK4 natifs stylés par `.coach-*` dans `style.css` (polices 28–36 pt, contraste WCAG AAA ≥ 7:1). Les mises à jour DSP passent par `schedule_snapshot_update()` → `GLib.idle_add`.
+- **3 Moteurs Cairo Natifs** :
+  - `curves_view.py` : buffer `deque(maxlen=1000)`, échelle dynamique, rendu 60 FPS `cr.line_to` / `cr.stroke`.
+  - `orientation_view.py` : projection isométrique 3D avec rotation Tait-Bryan $R = R_z(\psi) R_y(\theta) R_x(\phi)$ vectorisée NumPy, algorithme du peintre et éclairage Lambertien $I = \max(0{,}2, \vec{N} \cdot \vec{L})$.
+  - `compass_view.py` : cadran polaire rotatif `cr.rotate(-radians(yaw))`.
 
-### Commandes Utiles de Diagnostic Shell
+---
+
+## 9. Stratégie de Tests, Qualité & CI Locale
+
 ```bash
-# Vérifier la compilation Python sans erreurs
-python3 -m py_compile main.py src/*.py src/ui/*.py
+# Compilation syntaxique complète
+python3 -m compileall -q main.py src tests
 
-# Lancer l'application avec affichage direct des logs en console
+# Suite complète (20 tests unitaires + intégration E2E 5+1 séances)
+python3 -m unittest discover -s tests -p "test_*.py" -v
+
+# Si pytest / ruff installés (cf. pyproject.toml)
+pytest tests/ --cov=src --cov-report=term-missing
+ruff check src/ tests/ main.py
+
+# Compilation firmware ESP32 (si PlatformIO CLI installé)
+cd firmware/esp32_relay && pio run
+```
+
+| Fichier de test | Périmètre couvert |
+| :--- | :--- |
+| `tests/test_acquisition.py` | Filtrage `0x61` vs `0x71`, non-fuite métadonnées, dispatch sans perte `BLEManager` sous GTK saturé, concurrence `DataRecorder`, décodage UDP 19 B + redondance $k=2$ + reboot `boot_id` + boucle UDP localhost. |
+| `tests/test_equine_dsp.py` | `SignalQualityMonitor` (`seq_num` & `Δt`), calibration inclinée + rejet mouvement + glissement `> 7°`, hystérésis virages, 4 allures, pied de galop + contre-galop, trot enlevé 1 vs 2 diagonaux + plancher $\sigma_{\min}$ + `WARNING`/`ALERT`, moteur threadé. |
+| `tests/test_horse_store.py` | CRUD SQLite, `ON DELETE CASCADE`, isolation multi-chevaux, exclusion `valid_for_baseline=0`, fenêtre glissante 10 séances. |
+| `tests/test_equine_integration.py` | Relecture E2E de 5 séances CSV symétriques + 1 asymétrique via `CSVReplaySource` → `EquineLocomotionEngine` → `HorseStore` (0 perte, `LEARNING` → `ALERT`, non-contamination). |
+
+---
+
+## 10. Guide d'Extension & Feuille de Route v2
+
+### Ajouter une nouvelle source d'acquisition
+1. Sous-classer `TelemetrySource` dans `src/<ma_source>.py`.
+2. Émettre `SensorData(is_imu_frame=True, ...)` vers `_lossless_callbacks` (et facultativement un callback UI décimé `GLib.idle_add`).
+3. Enregistrer la source dans `MainWindow.__init__`, `_on_coach_session_toggle` et `SOURCE_KEYS` dans `src/ui/coach_view.py`.
+
+### Feuille de route v2 (mémorisée depuis la conception EGM)
+- **Profils capteur sélectionnables par séance** (`50Hz_0x61`, `100Hz_0x61`, `50Hz_0x61_Quat` + décodage 11 octets `0x59` et canal retour UDP `5556` authentifié).
+- **Classifieur ML pour le pied de galop** entraîné sur les archives CSV brutes accumulées (objectif `< 5 %` sur pied de galop et contre-galop).
+- **Annonces audio en oreillette Bluetooth** pour le coach sans regarder l'écran.
+- **Extension multi-capteurs** (migration SQLite `PRAGMA user_version = 2` ajoutant `sensor_id`).
+
+---
+
+## 11. Dépannage Développeur & Commandes de Diagnostic
+
+```bash
+# Vérifier les imports GTK4 et la taille exacte de l'en-tête UDP (19 octets)
+python3 -c "import src.ui.coach_view, src.ui.window, struct; assert struct.calcsize('<2sHIQbBB') == 19; print('OK')"
+
+# Lancer avec logs temps réel sur stdout
 PYTHONUNBUFFERED=1 python3 main.py
 
-# Consulter les 50 dernières lignes de logs
-tail -n 50 ~/.local/share/wt9011dcl-gnome/app.log
-```
+# Inspecter la base SQLite locale
+sqlite3 ~/.local/share/wt9011dcl-gnome/equine.db "SELECT h.name, COUNT(s.id) AS total, SUM(s.valid_for_baseline) AS valid FROM horses h LEFT JOIN sessions s ON s.horse_id = h.id GROUP BY h.id;"
 
----
-
-## 10. Architecture Mode Coach Équin (Acquisition sans perte, DSP NumPy, SQLite & ESP32)
-
-### 10.1. Abstraction `TelemetrySource` & Enregistreur Asynchrone
-- **`src/telemetry_source.py`** unifie `BLEManager`, `ESP32UDPSource` et `CSVReplaySource` autour de callbacks sans perte émettant `SensorData`.
-- **`src/protocol.py`** positionne `is_imu_frame = True` uniquement sur les trames IMU primaires (`0x61`, `0x51`, `0x52`) et `False` sur les réponses de registres `0x71`, évitant tout doublon dans le pipeline DSP et le CSV.
-- **`src/recorder.py`** découple l'ingestion (`add_sample` via `queue.Queue.put_nowait`) de l'écriture disque sur un thread dédié (`csv-recorder-writer`), évitant de bloquer la boucle BLE/UDP lors des `flush()`.
-
-### 10.2. Protocole UDP ESP32 (`src/esp32_udp_source.py` & `firmware/esp32_relay/`)
-- **Découverte unicast** : le PC envoie `b"WTHB"` toutes les 2 s sur `192.168.4.1:5555` ; l'ESP32 enregistre le pair (timeout 10 s).
-- **En-tête binaire 19 octets** (`struct '<2sHIQbBB'`) : `magic ('WT')`, `boot_id (uint16)`, `seq (uint32)`, `esp_ts_us (uint64)`, `rssi (int8)`, `frame_count (1..3)`, `frame_len (20)`, suivi de `frame_count * 20` octets `0x61` (plus ancien en premier) pour récupérer les micro-pertes Wi-Fi sans blocage TCP.
-- **Compilation firmware** : copier `firmware/esp32_relay/include/secrets.h.example` vers `secrets.h`, puis lancer `cd firmware/esp32_relay && pio run`.
-
-### 10.3. Pipeline DSP Équin (`src/equine/`) & SQLite (`src/storage/horse_store.py`)
-- **`models.py`** : énumérations, `AnatomicalSample`, `DSPConfig` (tous seuils configurables), `LocomotionSnapshot`, `SessionSummary`.
-- **`dsp.py`** : biquads Butterworth d'ordre 2 en NumPy pur (adaptés à $f_s$ mesuré), `SignalQualityMonitor`, `MountingCalibrator` (repère `+X` avant, détection glissement `> 7°` + adaptation lente bornée), `TrackSegmenter`, `GaitClassifier`, `CanterLeadDetector` (+ contre-galop) et `SymmetryAnalyzer` (atténuation trot enlevé sur 2 diagonaux, plancher $\sigma_{\min} = 0{,}03$).
-- **`engine.py`** : `EquineLocomotionEngine` sur thread dédié (`queue.Queue(maxsize=512)`), émettant vers `CoachView` à 8 Hz.
-- **`horse_store.py`** : 2 tables SQLite (`horses`, `sessions`, `ON DELETE CASCADE`, `PRAGMA user_version = 1`) dans `~/.local/share/wt9011dcl-gnome/equine.db`. Les séances en alerte ou avec glissement sont automatiquement exclues de la référence (`valid_for_baseline = 0`).
-
-### 10.4. Exécution des Tests
-```bash
-python3 -m compileall -q main.py src tests
-python3 -m unittest discover -s tests -p "test_*.py" -v
+# Suivre les logs système
+tail -f ~/.local/share/wt9011dcl-gnome/app.log
 ```
